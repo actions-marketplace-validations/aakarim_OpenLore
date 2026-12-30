@@ -1,6 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { useAsync } from "./hooks";
+import { useAsync, useModalLock } from "./hooks";
+import {
+  ChartIcon,
+  CloseIcon,
+  CopyIcon,
+  LinkIcon,
+  RefreshIcon,
+  SettingsIcon,
+} from "./icons";
 import type { FileResponse, HistoryResponse, Session } from "./types";
 
 const basename = (path: string) =>
@@ -140,26 +148,15 @@ function FileInfo({
   file,
   ratio,
   contextWindow,
-  onCopy,
   onAnalytics,
   onSettings,
 }: {
   file: FileResponse;
   ratio: number;
   contextWindow: number;
-  onCopy: (value: string) => void | Promise<void>;
   onAnalytics: () => void;
   onSettings?: () => void;
 }) {
-  const [copyStatus, setCopyStatus] = useState("");
-  const copy = async (value: string, label: string) => {
-    try {
-      await onCopy(value);
-      setCopyStatus(`${label} copied.`);
-    } catch {
-      setCopyStatus(`Couldn’t copy ${label.toLowerCase()}.`);
-    }
-  };
   const estimatedTokens =
     ratio > 0 ? Math.ceil(file.facts.characters / ratio) : 0;
   return (
@@ -189,22 +186,19 @@ function FileInfo({
       </dl>
       <p>Activity over time is in Analytics → Usage.</p>
       <code className="path-code">{file.path}</code>
-      <div className="link-actions">
-        <button onClick={() => void copy(file.path, "Agent path")}>
-          Copy agent path
-        </button>
-        <button onClick={() => void copy(location.href, "URL")}>
-          Copy URL
-        </button>
-      </div>
-      <output aria-live="polite" className="copy-status">
-        {copyStatus}
-      </output>
       <div className="detail-actions">
-        <button className="primary" onClick={onAnalytics}>
-          Analytics ↗
+        <button
+          className="primary"
+          aria-label="View file analytics"
+          onClick={onAnalytics}
+        >
+          Analytics <ChartIcon />
         </button>
-        {onSettings && <button onClick={onSettings}>⚙ Settings</button>}
+        {onSettings && (
+          <button onClick={onSettings}>
+            <SettingsIcon /> Settings
+          </button>
+        )}
       </div>
     </div>
   );
@@ -286,38 +280,99 @@ function Timeline({ path }: { path: string }) {
     </>
   );
 }
+export type Heading = { level: number; text: string };
+const headingSelector = "h1,h2,h3,h4,h5,h6";
+export function markdownOutline(html: string): Heading[] {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  return [...doc.body.querySelectorAll(headingSelector)].map((heading) => ({
+    level: Number(heading.tagName[1]),
+    text: heading.textContent?.trim() || "Untitled section",
+  }));
+}
+function Outline({
+  headings,
+  active,
+  onHeading,
+}: {
+  headings: Heading[];
+  active: number;
+  onHeading: (index: number) => void;
+}) {
+  if (!headings.length)
+    return <p className="empty">No headings in this document.</p>;
+  const top = Math.min(...headings.map((heading) => heading.level));
+  return (
+    <nav aria-label="Document outline">
+      <ol className="outline">
+        {headings.map((heading, index) => (
+          <li key={index} style={{ paddingLeft: (heading.level - top) * 14 }}>
+            <button
+              aria-current={index === active ? "location" : undefined}
+              onClick={() => onHeading(index)}
+            >
+              {heading.text}
+            </button>
+          </li>
+        ))}
+      </ol>
+    </nav>
+  );
+}
 export function Details({
   file,
   ratio = 4,
   contextWindow,
-  onCopy,
   onAnalytics,
   onSettings,
+  outline,
+  activeHeading = -1,
+  onHeading,
 }: {
   file: FileResponse;
   ratio?: number;
   contextWindow: number;
-  onCopy: (value: string) => void | Promise<void>;
   onAnalytics: () => void;
   onSettings?: () => void;
+  outline?: Heading[];
+  activeHeading?: number;
+  onHeading?: (index: number) => void;
 }) {
-  const [tab, setTab] = useState<"info" | "timeline">("info");
+  const [tab, setTab] = useState<"info" | "outline" | "timeline">("info");
+  const hasOutline = Boolean(outline && onHeading);
+  const current = tab === "outline" && !hasOutline ? "info" : tab;
   return (
     <>
       <div className="info-tabs" role="tablist">
-        <button aria-selected={tab === "info"} onClick={() => setTab("info")}>
+        <button
+          aria-selected={current === "info"}
+          onClick={() => setTab("info")}
+        >
           Info
         </button>
+        {hasOutline && (
+          <button
+            aria-selected={current === "outline"}
+            onClick={() => setTab("outline")}
+          >
+            Outline
+          </button>
+        )}
         <button
-          aria-selected={tab === "timeline"}
+          aria-selected={current === "timeline"}
           onClick={() => setTab("timeline")}
         >
           Timeline
         </button>
       </div>
-      {tab === "info" ? (
+      {current === "info" ? (
         <FileInfo
-          {...{ file, ratio, contextWindow, onCopy, onAnalytics, onSettings }}
+          {...{ file, ratio, contextWindow, onAnalytics, onSettings }}
+        />
+      ) : current === "outline" ? (
+        <Outline
+          headings={outline!}
+          active={activeHeading}
+          onHeading={onHeading!}
         />
       ) : (
         <Timeline path={file.path} />
@@ -332,6 +387,7 @@ export function FileReader({
   onMode,
   onFile,
   onAnalytics,
+  onCopy,
   ratio = 4,
   contextWindow,
   scrollPosition,
@@ -343,20 +399,76 @@ export function FileReader({
   onMode: (mode: "preview" | "source") => void;
   onFile: (path: string) => void;
   onAnalytics: () => void;
+  onCopy: (value: string) => void;
   ratio?: number;
   contextWindow: number;
   scrollPosition: number;
   onScroll: (position: number) => void;
 }) {
   const state = useAsync((signal) => api.file(path, signal), [path]);
+  const pathId = useId();
+  const [showPath, setShowPath] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const onScrollRef = useRef(onScroll);
   onScrollRef.current = onScroll;
+  const outline = useMemo(
+    () => (state.data?.html ? markdownOutline(state.data.html) : undefined),
+    [state.data],
+  );
+  const [activeHeading, setActiveHeading] = useState(-1);
+  const pendingHeading = useRef<number | null>(null);
+  const headingElements = () => [
+    ...(scrollRef.current?.querySelectorAll<HTMLElement>(
+      headingSelector
+        .split(",")
+        .map((tag) => `.markdown ${tag}`)
+        .join(","),
+    ) ?? []),
+  ];
+  const trackHeading = () => {
+    const container = scrollRef.current;
+    if (!container || !outline?.length) return;
+    const top = container.getBoundingClientRect().top + 24;
+    let active = 0;
+    headingElements().forEach((heading, index) => {
+      if (heading.getBoundingClientRect().top <= top) active = index;
+    });
+    setActiveHeading(active);
+  };
+  const revealHeading = (index: number) => {
+    const container = scrollRef.current;
+    const heading = headingElements()[index];
+    if (!container || !heading) return;
+    container.scrollTop +=
+      heading.getBoundingClientRect().top -
+      container.getBoundingClientRect().top -
+      16;
+    setActiveHeading(index);
+  };
+  const scrollToHeading = (index: number) => {
+    if (mode === "preview") return revealHeading(index);
+    pendingHeading.current = index;
+    onMode("preview");
+  };
+  useEffect(() => {
+    if (mode !== "preview" || pendingHeading.current === null) return;
+    revealHeading(pendingHeading.current);
+    pendingHeading.current = null;
+  }, [mode, state.data]);
+  useEffect(() => {
+    if (!showPath) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setShowPath(false);
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [showPath]);
   useEffect(() => {
     if (!state.data) return;
     const mobile = matchMedia("(max-width: 760px)").matches;
     if (!mobile) {
       if (scrollRef.current) scrollRef.current.scrollTop = scrollPosition;
+      trackHeading();
       return;
     }
     window.scrollTo(0, scrollPosition);
@@ -375,16 +487,71 @@ export function FileReader({
       <div className="state error" role="alert">
         <strong>Couldn’t open this file</strong>
         <p>{state.error.message}</p>
+        <button onClick={state.refresh}>Try again</button>
       </div>
     );
   const file = state.data;
   if (!file) return null;
-  const copy = (value: string) => navigator.clipboard.writeText(value);
   return (
     <div className="file-layout">
       <section className="reader">
         <div className="reader-head">
-          <strong>{basename(path)}</strong>
+          <div className="file-title">
+            <div
+              className="file-location"
+              onMouseEnter={() => setShowPath(true)}
+              onMouseLeave={(event) => {
+                if (!event.currentTarget.contains(document.activeElement))
+                  setShowPath(false);
+              }}
+              onBlur={() => setShowPath(false)}
+            >
+              <button
+                className="file-name"
+                aria-label={`Show path for ${basename(path)}`}
+                aria-describedby={pathId}
+                onFocus={() => setShowPath(true)}
+                onClick={(event) => {
+                  event.currentTarget.focus();
+                  setShowPath(true);
+                }}
+              >
+                {basename(path)}
+              </button>
+              <span
+                className="file-path"
+                id={pathId}
+                role="tooltip"
+                hidden={!showPath}
+              >
+                {path}
+              </span>
+            </div>
+            <button
+              className="icon-button"
+              aria-label="Copy agent path"
+              title="Copy agent path"
+              onClick={() => onCopy(path)}
+            >
+              <CopyIcon />
+            </button>
+            <button
+              className="icon-button"
+              aria-label="Copy URL"
+              title="Copy URL"
+              onClick={() => onCopy(location.href)}
+            >
+              <LinkIcon />
+            </button>
+            <button
+              className="icon-button"
+              aria-label="Refresh file"
+              title="Refresh file"
+              onClick={state.refresh}
+            >
+              <RefreshIcon />
+            </button>
+          </div>
           <div className="view-toggle">
             <button
               aria-pressed={mode === "preview"}
@@ -406,8 +573,9 @@ export function FileReader({
           className="document-scroll"
           ref={scrollRef}
           onScroll={(event) => {
-            if (!matchMedia("(max-width: 760px)").matches)
-              onScroll(event.currentTarget.scrollTop);
+            if (matchMedia("(max-width: 760px)").matches) return;
+            onScroll(event.currentTarget.scrollTop);
+            if (mode === "preview") trackHeading();
           }}
         >
           {file.binary ? (
@@ -429,8 +597,10 @@ export function FileReader({
           file={file}
           ratio={ratio}
           contextWindow={contextWindow}
-          onCopy={copy}
           onAnalytics={onAnalytics}
+          outline={file.binary ? undefined : outline}
+          activeHeading={activeHeading}
+          onHeading={scrollToHeading}
         />
       </aside>
     </div>
@@ -487,7 +657,6 @@ export function MobileDetails({
               file={state.data}
               ratio={ratio}
               contextWindow={contextWindow}
-              onCopy={(value) => navigator.clipboard.writeText(value)}
               onAnalytics={onAnalytics}
               onSettings={onSettings}
             />
@@ -508,29 +677,7 @@ export function Sheet({
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const before = document.activeElement as HTMLElement;
-    const scrollY = window.scrollY;
-    const previous = {
-      overflow: document.body.style.overflow,
-      position: document.body.style.position,
-      top: document.body.style.top,
-      width: document.body.style.width,
-    };
-    document.body.style.overflow = "hidden";
-    document.body.style.position = "fixed";
-    document.body.style.top = `-${scrollY}px`;
-    document.body.style.width = "100%";
-    ref.current?.focus();
-    return () => {
-      document.body.style.overflow = previous.overflow;
-      document.body.style.position = previous.position;
-      document.body.style.top = previous.top;
-      document.body.style.width = previous.width;
-      window.scrollTo(0, scrollY);
-      before?.focus();
-    };
-  }, []);
+  useModalLock(ref);
   const keyboard = (event: React.KeyboardEvent) => {
     if (event.key === "Escape") {
       onClose();
@@ -574,7 +721,7 @@ export function Sheet({
         <header>
           <h2 id="sheet-title">{title}</h2>
           <button className="close" onClick={onClose} aria-label="Close">
-            ×
+            <CloseIcon />
           </button>
         </header>
         {children}

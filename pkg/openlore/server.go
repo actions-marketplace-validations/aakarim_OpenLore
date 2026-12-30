@@ -56,10 +56,11 @@ type Server struct {
 	// as knowledge-backend that does its own scoping): callers get full access.
 	// When true, an access-control policy was loaded and identity scoping is
 	// enforced (docsets filtered, anonymous is read-only).
-	auth         *config.AuthConfig
-	authMu       sync.RWMutex
-	runtimeAuth  atomic.Pointer[config.AuthConfig]
-	authEnforced bool
+	auth               *config.AuthConfig
+	authMu             sync.RWMutex
+	runtimeConfig      atomic.Pointer[liveConfig]
+	initialProjections map[string]vfs.FileSystem
+	authEnforced       bool
 	// grants is the registry of grant types (ro/rw + plugin-contributed like
 	// publish). A grant name in lore.json with no registered type fails startup.
 	grants             *grantRegistry
@@ -80,14 +81,16 @@ type Server struct {
 	passkeys           *passkeys.Passkeys
 	logger             *slog.Logger
 	motd               string
+	plugins            map[string]string
 
 	onConnect    OnConnectFunc
 	onDisconnect OnDisconnectFunc
 	sessionFSFn  SessionFSFn
 
 	// jobs runs async external work (Part D), surfaced read-only at /jobs.
-	jobs    *JobManager
-	history HistoryStore
+	jobs     *JobManager
+	history  HistoryStore
+	docstore *Docstore
 
 	// writeLog is the single ordered write log + serialized applier: the sole
 	// writer to the substrate. Non-nil only when the substrate is writable
@@ -110,9 +113,9 @@ type Server struct {
 
 	// metaExtenders are the `lore meta` extenders contributed by plugins,
 	// installed per session in buildSessionShell.
-	metaExtenders []meta.Extender
-	metaFilters   []meta.Filter
-	validators    []validation.Validator
+	metaExtenders       []meta.Extender
+	metaFilterProviders []MetaFilterProvider
+	validators          []validation.Validator
 
 	// postCommitMW is the post-commit middleware contributed by plugins, run at
 	// the applier after a durable commit (feed emit, post_write hooks) in
@@ -202,6 +205,10 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		dataDir = ".openlore"
 	}
 	s.audit = NewJSONLAuditLog(filepath.Join(dataDir, "audit", "events.jsonl"))
+	s.docstore, err = OpenDocstore(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("opening docstore: %w", err)
+	}
 
 	// Construct shellexec now, but register built-ins after auth/docsets are
 	// loaded so Agent Skills admission can be the outermost write middleware.
@@ -265,6 +272,9 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 	var agentSkills *agentSkillsPlugin
 	if cfg.Plugins.Skills.Enabled {
 		agentSkills = newAgentSkills(s.auth.Docsets, s.merge, s.canonicalPath, logger, cfg.Plugins.Skills)
+		agentSkills.liveDocsets = func() map[string]config.DocsetSpec { return s.currentAuth().Docsets }
+		agentSkills.gateway = s.docstore
+		agentSkills.remote.Store = s.docstore
 		s.agentSkills = agentSkills
 		if err := s.registerPlugin(agentSkills); err != nil {
 			return nil, err
@@ -278,11 +288,16 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		return nil, err
 	}
 	s.rules = rulesPlugin
+	rulesPlugin.liveEngine = func() *rules.Engine {
+		if live := s.runtimeConfig.Load(); live != nil {
+			return live.engine
+		}
+		return rulesPlugin.engine
+	}
 	// OKF metadata remains owned by the existing adapter; admission and
 	// validation are provided exclusively by the rules engine above.
-	if anyDocsetHasOKF(s.auth.Docsets) {
-		s.metaExtenders = append(s.metaExtenders, newOKF(s.auth.Docsets, logger).MetaExtenders()...)
-	}
+	okf := &okfPlugin{liveDocsets: func() map[string]config.DocsetSpec { return s.currentAuth().Docsets }}
+	s.metaExtenders = append(s.metaExtenders, okf.MetaExtenders()...)
 	if shellPlugin != nil {
 		if err := s.registerPlugin(shellPlugin); err != nil {
 			return nil, err
@@ -296,6 +311,7 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		s.merge.SetRoot(rootFS)
 	} else if rootDir != "" {
 		dirFS := NewDirFS(rootDir, cfg.Files).WithDocsetRoots(docsetRoots)
+		dirFS.liveDocsetRoots = s.allDocsetRoots
 		s.merge.SetRoot(dirFS)
 	} else if cfg.WritableDir != "" {
 		info, err := os.Stat(cfg.WritableDir)
@@ -303,6 +319,7 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 			return nil, fmt.Errorf("writable_dir %q is not a directory", cfg.WritableDir)
 		}
 		upper := NewDirFS(cfg.WritableDir, cfg.Files).WithDocsetRoots(docsetRoots)
+		upper.liveDocsetRoots = s.allDocsetRoots
 		if lowerFS != nil {
 			s.merge.SetRoot(NewOverlayFS(upper, NewFSAdapter(lowerFS, cfg.Files)))
 		} else {
@@ -311,13 +328,21 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 	} else if lowerFS != nil {
 		s.merge.SetRoot(NewFSAdapter(lowerFS, cfg.Files))
 	}
+	if err := s.mountProjections(); err != nil {
+		return nil, err
+	}
+	if agentSkills != nil {
+		if err := agentSkills.reconcileInstallations(nil); err != nil {
+			return nil, fmt.Errorf("migrating linked skills: %w", err)
+		}
+	}
 
 	if cfg.Analytics.IsEnabled() {
 		analyticsCfg := cfg.Analytics
 		if !filepath.IsAbs(analyticsCfg.Dir) {
 			analyticsCfg.Dir = filepath.Join(dataDir, analyticsCfg.Dir)
 		}
-		excluded, err := analyticsInternalRoots(s.merge, dataDir, analyticsCfg.Dir)
+		knowledgeScopes, err := s.knowledgeScopes(s.currentAuth())
 		if err != nil {
 			return nil, fmt.Errorf("resolving analytics content exclusions: %w", err)
 		}
@@ -325,14 +350,13 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		if analyticsErr != nil {
 			return nil, fmt.Errorf("configuring analytics: %w", analyticsErr)
 		}
-		var knowledgeScopes []analytics.KnowledgeScope
-		for name, docset := range s.currentAuth().Docsets {
-			for _, mapping := range docset.Paths {
-				knowledgeScopes = append(knowledgeScopes, analytics.KnowledgeScope{Name: name, Root: displayPath(mapping), Exclude: excluded})
-			}
-		}
 		service.SetKnowledgeScopes(knowledgeScopes)
 		s.analytics = service
+		if s.authEnforced {
+			for _, warning := range analyticsCapabilityWarnings(s.auth) {
+				logger.Warn("analytics authorization", "warning", warning)
+			}
+		}
 		if err := s.registerPlugin(&analyticsPlugin{service: service, server: s}); err != nil {
 			return nil, err
 		}
@@ -364,7 +388,8 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 			return nil, fmt.Errorf("opening history blob store: %w", blobErr)
 		}
 		commitPath := filepath.Join(dataDir, "history", "commits.jsonl")
-		s.writeLog.SetCommitJournal(commitPath, blobs, cfg.Analytics.HistoryBlobsEnabled())
+		var journal CommitJournal = docstoreJournal{server: s, journal: fileCommitJournal(commitPath)}
+		s.writeLog.SetCommitJournal(journal, blobs, cfg.Analytics.HistoryBlobsEnabled())
 		s.historyPath = commitPath
 		if s.analytics != nil {
 			cursor, cursorErr := OpenHistoryCursor(commitPath, HistoryPosition{})
@@ -388,9 +413,14 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		s.writeLog.SetCommitState(rulesPlugin.CommitState)
 		s.writeLog.SetPreApply(func(identity *Identity, attribution Attribution, changes vfs.ChangeSet) error {
 			for _, change := range changes.Leaves() {
+				// Admission has already resolved aliases. Never authorize a new
+				// destination while persisting the old canonical target.
+				if s.canonicalPath(change.Target) != change.Target {
+					return fmt.Errorf("%w: canonical target changed for %s; retry the operation", os.ErrPermission, change.Target)
+				}
 				if identity != nil {
-					if !s.identityCanWrite(*identity, change.Action, change.Target) {
-						return mutationDeniedError(s.merge, change.Action, change.Target)
+					if err := s.identityWriteError(*identity, change.Action, change.Target); err != nil {
+						return err
 					}
 				} else if isDirConfigPath(change.Target) || (change.Action == vfs.ChangeActionRemoveAll && treeContainsDirConfig(s.merge, change.Target)) {
 					// Approved/deferred submissions preserve attribution but not the
@@ -398,6 +428,9 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 					// requires config.edit; the caller must resubmit normally.
 					return os.ErrPermission
 				}
+			}
+			if err := validateFolderIndexes(s.merge, changes); err != nil {
+				return err
 			}
 			if err := rulesPlugin.PreApply(attribution, changes); err != nil {
 				return err
@@ -408,8 +441,16 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 			return nil
 		})
 		if agentSkills != nil {
+			agentSkills.ordered = s.writeLog.Do
 			agentSkills.submit = func(ctx context.Context, cs vfs.ChangeSet) error {
-				_, err := s.CommitChangeSet(ctx, Attribution{Principal: "agent_skills_remote", internal: true}, cs)
+				// Remote sync is a fresh trusted proposal, not a replay of a
+				// held operation. Materialize its indexes before serialized
+				// validation; keep the existing internal-sync authorization.
+				cs, err := expandFolderIndexes(s.merge, s.canonicalChangeSet(cs))
+				if err != nil {
+					return err
+				}
+				_, err = s.CommitChangeSet(ctx, Attribution{Principal: "agent_skills_remote", internal: true}, cs)
 				return err
 			}
 		}
@@ -422,25 +463,26 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 		s.merge.MountSystem("jobs", NewJobsFS(s.jobs))
 	}
 
-	// Load skills
-	skillReg := skills.NewRegistry()
-
-	// Load embedded skills
+	// Embedded skills are session-aware templates; runtime skills from
+	// --skills-dir are served verbatim and override embedded ones by name.
+	embeddedSkills := skills.NewRegistry()
 	if embSkills := assets.Skills(); embSkills != nil {
-		if err := skillReg.LoadFromFS(embSkills); err != nil {
+		if err := embeddedSkills.LoadFromFS(embSkills); err != nil {
 			return nil, fmt.Errorf("loading embedded skills: %w", err)
 		}
 	}
-
-	// Load runtime skills from directory
+	runtimeSkills := skills.NewRegistry()
 	if cfg.SkillsDir != "" {
-		if err := skillReg.LoadFromDir(cfg.SkillsDir); err != nil {
+		if err := runtimeSkills.LoadFromDir(cfg.SkillsDir); err != nil {
 			return nil, fmt.Errorf("loading skills from %s: %w", cfg.SkillsDir, err)
 		}
 	}
-
-	// Register skills as shell commands
-	for name, skill := range skillReg.All() {
+	for name, skill := range embeddedSkills.All() {
+		if _, overridden := runtimeSkills.Get(name); !overridden {
+			cmds.RegisterTemplatedSkill(name, skill.Description, skill.Content)
+		}
+	}
+	for name, skill := range runtimeSkills.All() {
 		cmds.RegisterSkill(name, skill.Description, skill.Content)
 	}
 
@@ -477,6 +519,7 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 			LorePath:     cfg.Passkeys.LorePath,
 			PasskeysFile: pkFile,
 			SessionTTL:   sessionTTL,
+			SSHPort:      s.config.AdvertisedSSHPort(),
 		}, sessionKey, logger)
 		if err != nil {
 			return nil, fmt.Errorf("setting up passkeys: %w", err)
@@ -506,8 +549,8 @@ func newServerWithRoot(rootDir string, rootFS vfs.FileSystem, lowerFS fs.FS, opt
 }
 
 func (s *Server) currentAuth() *config.AuthConfig {
-	if auth := s.runtimeAuth.Load(); auth != nil {
-		return auth
+	if live := s.runtimeConfig.Load(); live != nil {
+		return live.auth
 	}
 	return s.auth
 }
@@ -543,13 +586,6 @@ func (s *Server) SetRootBashFS(fsys vfs.FileSystem) {
 // the returned filesystem for that session's shell.
 func (s *Server) SetSessionFSFn(fn SessionFSFn) {
 	s.sessionFSFn = fn
-}
-
-func (s *Server) advertisedSSHPort() int {
-	if s.config.ExternalSSHPort != 0 {
-		return s.config.ExternalSSHPort
-	}
-	return s.config.Port
 }
 
 func publicKeyMatches(configured string, presented gossh.PublicKey) bool {
@@ -717,6 +753,9 @@ func (s *Server) sftpSubsystem(sess ssh.Session) {
 	// outside their grants over SFTP.
 	id := s.resolveIdentity(sess)
 	handler := NewSFTPHandler(s.buildSessionFS(id))
+	handler.denied = func(p string) error {
+		return s.mutationDenied(vfs.ChangeActionWrite, p)
+	}
 	handler.writesDisabled = s.config.Readonly
 	server := sftp.NewRequestServer(sess, sftp.Handlers{
 		FileGet:  handler,
@@ -781,12 +820,12 @@ func (s *Server) shellHandler(next ssh.Handler) ssh.Handler {
 		// first and cannot faithfully reconstruct shell operators such as output
 		// redirection, especially when an operator is adjacent to another word.
 		if cmdLine := sess.RawCommand(); cmdLine != "" {
-			exitCode := sh.ExecPipeline(cmdLine, sess, sess.Stderr(), sess)
+			exitCode := sh.ExecPipelineContext(ctx, cmdLine, sess, sess.Stderr(), sess)
 			sess.Exit(exitCode)
 			return
 		}
 
-		interactiveOpts := shell.InteractiveOptions{Width: 80}
+		interactiveOpts := shell.InteractiveOptions{Context: ctx, Width: 80}
 		if pty, windowChanges, ok := sess.Pty(); ok {
 			interactiveOpts.Width = pty.Window.Width
 			widthChanges := make(chan int, 1)
@@ -855,7 +894,7 @@ func (s *Server) RegisterPlugin(p any) error {
 // is read-only (no write log), it returns vfs.ErrReadOnly.
 func (s *Server) CommitChangeSet(ctx context.Context, attribution Attribution, cs vfs.ChangeSet) (WriteResult, error) {
 	if s.writeLog == nil {
-		return WriteResult{}, vfs.ErrReadOnly
+		return WriteResult{}, fmt.Errorf("%w: server has no write log; check readonly setting", vfs.ErrReadOnly)
 	}
 	cs = s.canonicalChangeSet(cs)
 	h, err := s.writeLog.Submit(ctx, attribution, cs)
@@ -864,15 +903,15 @@ func (s *Server) CommitChangeSet(ctx context.Context, attribution Attribution, c
 
 func (s *Server) AdmitChangeSet(ctx context.Context, id Identity, cs vfs.ChangeSet) (WriteResult, error) {
 	if s.writeLog == nil {
-		return WriteResult{}, vfs.ErrReadOnly
+		return WriteResult{}, fmt.Errorf("%w: server has no write log; check readonly setting", vfs.ErrReadOnly)
 	}
 	cs = s.canonicalChangeSet(cs)
 	if err := vfs.ValidateChangeSet(cs); err != nil {
 		return WriteResult{}, err
 	}
 	for _, change := range cs.Leaves() {
-		if !s.identityCanWrite(id, change.Action, change.Target) {
-			return WriteResult{}, mutationDeniedError(s.merge, change.Action, change.Target)
+		if err := s.identityWriteError(id, change.Action, change.Target); err != nil {
+			return WriteResult{}, err
 		}
 	}
 	return s.writeChain()(ctx, newIdentityWriteOp(id, cs))
@@ -914,10 +953,12 @@ func (s *Server) canonicalChangeSet(cs vfs.ChangeSet) vfs.ChangeSet {
 func (s *Server) registerPlugin(p any) error {
 	if fp, ok := p.(MetaFilterProvider); ok {
 		claimed := map[string]bool{}
-		for _, existing := range s.metaFilters {
-			claimed[existing.Name] = true
-			for _, alias := range existing.Aliases {
-				claimed[alias] = true
+		for _, provider := range s.metaFilterProviders {
+			for _, existing := range provider.MetaFilters() {
+				claimed[existing.Name] = true
+				for _, alias := range existing.Aliases {
+					claimed[alias] = true
+				}
 			}
 		}
 		for _, f := range fp.MetaFilters() {
@@ -953,7 +994,7 @@ func (s *Server) registerPlugin(p any) error {
 		s.metaExtenders = append(s.metaExtenders, mp.MetaExtenders()...)
 	}
 	if fp, ok := p.(MetaFilterProvider); ok {
-		s.metaFilters = append(s.metaFilters, fp.MetaFilters()...)
+		s.metaFilterProviders = append(s.metaFilterProviders, fp)
 	}
 	if vp, ok := p.(ValidatorProvider); ok {
 		s.validators = append(s.validators, vp.Validators()...)
@@ -961,9 +1002,15 @@ func (s *Server) registerPlugin(p any) error {
 	// Record the plugin's identity + version in the boot logs. Logged per
 	// registration so it captures plugins registered after NewServer (e.g. the
 	// inbox plugin, wired by the CLI via RegisterPlugin) too.
-	if ip, ok := p.(PluginInfoProvider); ok && s.logger != nil {
+	if ip, ok := p.(PluginInfoProvider); ok {
 		info := ip.Info()
-		s.logger.Info("plugin registered", "name", info.Name, "version", info.Version)
+		if s.plugins == nil {
+			s.plugins = make(map[string]string)
+		}
+		s.plugins[info.Name] = info.Version
+		if s.logger != nil {
+			s.logger.Info("plugin registered", "name", info.Name, "version", info.Version)
+		}
 	}
 	if hp, ok := p.(HTTPRouteProvider); ok {
 		s.httpRoutes = append(s.httpRoutes, hp)
@@ -988,7 +1035,9 @@ func (s *Server) writeChain() WriteHandler {
 		}
 		return WriteResult{Hash: h}, err
 	}
-	return chainWrite(terminal, s.writeMW...)
+	// Expand opted-in indexes before every policy decision, then authorize the
+	// generated leaves too. The log commits the resulting batch atomically.
+	return s.folderIndexAdmission(chainWrite(terminal, s.writeMW...))
 }
 
 // readChain composes the read (before-read) middleware around a no-op terminal
@@ -1021,17 +1070,16 @@ func (s *Server) buildSessionFS(id Identity) vfs.FileSystem {
 	// Expose this identity's aliases outermost so callers can retain the alias
 	// spelling while every internal operation, including CAS tracking, sees the
 	// canonical path. Ungranted aliases are never added to the session tree.
-	if aliases := s.aliasesForIdentity(id); len(aliases) > 0 {
-		sessionFS = newAliasFS(sessionFS, aliases)
-	}
+	sessionFS = newLiveAliasFS(sessionFS, func() []pathAlias {
+		view := s.readView()
+		return view.aliasesForIdentity(view.liveReadIdentity(id))
+	})
 	return sessionFS
 }
 
-// buildCanonicalSessionFS constructs the per-session filesystem without path
-// aliases. The web browser uses this view so its folder tree presents each
-// docset only once; filesystem-oriented transports decorate it with aliases in
-// buildSessionFS.
-func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
+// buildCanonicalRawSessionFS retains authorization and read middleware without
+// presentation transforms or the session's user-visible read/CAS tracking.
+func (s *Server) buildCanonicalRawSessionFS(id Identity) vfs.FileSystem {
 	id = s.resolveSessionIdentity(id)
 
 	// Build per-session filesystem scoped to the identity's readable roots.
@@ -1042,7 +1090,7 @@ func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
 	// unenforced/trusted mode the session sees the whole merge FS (all mounts).
 	sessionFS := vfs.FileSystem(s.merge)
 	if s.authEnforced {
-		sessionFS = newScopedReadFS(sessionFS, s.readableRoots(id), s.allDocsetRoots())
+		sessionFS = &liveReadFS{WritableFS: s.merge, server: s, identity: id}
 	}
 	// Read (before-read) gate: run the read middleware chain in front of every
 	// Stat/ReadDir/ReadFile so a plugin can (e.g.) refresh the substrate or
@@ -1065,17 +1113,16 @@ func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
 	canWrite := s.authEnforced && id.IdentityName != "" && id.IdentityName != "guest" && scopeGrantsWrite(id.Scopes)
 	// Every mutation is checked against current role membership, the governing
 	// docset ACL, token scope, and readonly locks. A grant such as `publish` can
-	// further restrict actions and paths. Guest/read-only identities receive a
-	// nil authorizer and fail closed.
+	// further restrict actions and paths. Sessions with no write authority fail
+	// closed; read-only locks and token ceilings retain their denial reasons.
 	if s.authEnforced {
 		var authz writeAuthorizer
-		if canWrite {
-			// Writes deliberately resolve current policy on every operation. The
-			// session snapshot remains authoritative for its stable read view.
+		if canWrite || s.config.Readonly || !scopeGrantsWrite(id.Scopes) {
+			// Writes deliberately resolve current policy on every operation.
 			writeID := id
 			writeID.policySnapshot = nil
-			authz = func(action vfs.ChangeAction, p string) bool {
-				return s.identityCanWrite(writeID, action, p)
+			authz = func(action vfs.ChangeAction, p string) error {
+				return s.identityWriteError(writeID, action, p)
 			}
 		}
 		sessionFS = newScopedWriteFS(sessionFS, authz)
@@ -1088,6 +1135,15 @@ func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
 			sessionFS = &configViewFS{WritableFS: writable, server: s, identity: id, attribution: id.attribution()}
 		}
 	}
+	return sessionFS
+}
+
+// buildCanonicalSessionFS constructs the per-session filesystem without path
+// aliases. The web browser uses this view so its folder tree presents each
+// docset only once; filesystem-oriented transports decorate it with aliases in
+// buildSessionFS.
+func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
+	sessionFS := s.buildCanonicalRawSessionFS(id)
 	// Session CAS: track the hash of every file read (and written) so a
 	// later blind overwrite compare-and-swaps against the version the
 	// caller last saw, without naming a hash — an overwrite fails if the
@@ -1111,8 +1167,12 @@ func (s *Server) buildCanonicalSessionFS(id Identity) vfs.FileSystem {
 			switch transformed := sessionFS.(type) {
 			case *writableReadTransformFS:
 				transformed.updateRemoteSkill = s.agentSkills.updateRemoteSkill
+				transformed.skillsRemote = s.agentSkills.remote
+				transformed.skillInstallationInfo = s.agentSkills.installationInfo
 			case *readTransformFS:
 				transformed.updateRemoteSkill = s.agentSkills.updateRemoteSkill
+				transformed.skillsRemote = s.agentSkills.remote
+				transformed.skillInstallationInfo = s.agentSkills.installationInfo
 			}
 		}
 	}
@@ -1162,6 +1222,10 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 	canAdmin := s.authEnforced && id.policySnapshot != nil && scopeGrantsWrite(id.Scopes) && s.hasCapabilityForPolicy(*id.policySnapshot, "lore:config:edit")
 
 	sh := shell.NewShell(sessionFS)
+	sh.SetInspectionFS(newLiveAliasFS(s.buildCanonicalRawSessionFS(id), func() []pathAlias {
+		view := s.readView()
+		return view.aliasesForIdentity(view.liveReadIdentity(id))
+	}))
 	sh.SetInvocationObserver(func(invocationID, parentID string) {
 		attribution.Extra["invocation_id"] = invocationID
 		attribution.Extra["parent_id"] = parentID
@@ -1179,7 +1243,7 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 				attrs = append(attrs, "identity", id.IdentityName)
 			}
 			if s.config.Debug {
-				s.logger.Debug("unsupported shell usage", attrs...)
+				s.logger.DebugContext(sh.Context(), "unsupported shell usage", attrs...)
 			}
 			if s.analytics != nil {
 				eventType := "command.unknown"
@@ -1188,15 +1252,13 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 					eventType = "syntax.unknown"
 					fields = map[string]any{"syntax": usage.Syntax}
 				}
-				s.analytics.Record(context.Background(), s.analyticsEvent(id, eventType, fields))
+				s.analytics.Record(sh.Context(), s.analyticsEvent(id, eventType, fields))
 			}
 		})
 	}
 	if s.analytics != nil && s.authEnforced && id.IdentityName != "" && id.IdentityName != "guest" {
 		sh.SetAnalytics(s.analytics)
-		sh.SetAnalyticsAuthorizer(func() bool {
-			return scopeGrantsWrite(id.Scopes) && s.hasCurrentCapability(id, "lore:analytics:admin")
-		})
+		sh.SetAnalyticsAuthorizer(func() error { return s.analyticsAdminDenial(id) })
 	}
 	if s.analytics != nil {
 		sh.SetFacts(s.analytics.NewContentFacts(sessionFS))
@@ -1215,13 +1277,16 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 		if s.metrics != nil {
 			s.metrics.TotalCommands.Add(1)
 		}
+		if s.config.Debug {
+			s.logger.DebugContext(ce.Context, "shell command completed", "exit_code", ce.ExitCode, "duration_ms", ce.Duration.Milliseconds(), "bytes_out", ce.BytesOut, "invocation_id", ce.InvocationID)
+		}
 		if s.analytics == nil {
 			return
 		}
 		e := s.analyticsEvent(id, "command.exec", map[string]any{"command": ce.Command, "argc": ce.Argc, "exit_code": ce.ExitCode, "duration_ms": ce.Duration.Milliseconds(), "bytes_out": ce.BytesOut, "pipeline_position": ce.PipelinePosition})
 		e.ID = ce.EventID
 		e.InvocationID = ce.InvocationID
-		s.analytics.Record(context.Background(), e)
+		s.analytics.Record(ce.Context, e)
 	})
 	if s.config.DefaultCwd != "" {
 		sh.SetCwd(s.config.DefaultCwd)
@@ -1235,6 +1300,9 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 	// an unrecognized/guest identity is read-only; a recognized
 	// identity may write and publish within its docsets.
 	if s.authEnforced {
+		sh.SetWriteDenialReason(func(p string) error {
+			return s.identityWriteError(id, vfs.ChangeActionWrite, p)
+		})
 		if canWrite || canAdmin {
 			allowed := []cmds.Action{}
 			if canWrite {
@@ -1272,13 +1340,21 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 		})
 	}
 
-	// Per-session docset views for `lore docsets` and publish inboxes for
-	// `publish`. Computed once here, where the access authority lives.
-	sh.SetDocsets(s.sessionDocsets(id))
+	// Existing shells discover new docsets and inboxes after a reload.
+	sh.SetDocsetLister(func() []cmds.DocsetInfo {
+		view := s.readView()
+		return view.sessionDocsets(view.liveReadIdentity(id))
+	})
+	sh.SetSourceLister(func() ([]cmds.SourceInfo, error) { return s.sourceRows(id) })
 	sh.SetSkillsManagementEnabled(s.config.Plugins.Skills.Enabled)
+	sh.SetConfigPlugins(s.plugins)
 	sh.SetSkillsRemoteConfig(s.config.Plugins.Skills.RemoteTimeout, s.config.Plugins.Skills.RemoteMaxBytes)
-	sh.SetMetaFilters(s.sessionMetaFilters(id))
-	sh.SetPublishTargets(s.sessionPublishTargets(id))
+	sh.SetMetaFilterLister(func() []meta.Filter { return s.sessionMetaFilters(id) })
+	sh.SetPublishTargetLister(func() []cmds.PublishTarget {
+		view := s.readView()
+		return view.sessionPublishTargets(view.liveReadIdentity(id))
+	})
+	sh.SetSSHTarget(s.config.SSHTarget())
 	sh.SetMetaExtenders(s.metaExtenders)
 	sh.SetValidators(s.validators)
 	a := id.attribution()
@@ -1287,7 +1363,7 @@ func (s *Server) buildSessionShell(id Identity) *shell.Shell {
 		sh.SetConfigReloadBackend(s)
 	}
 	if s.history != nil {
-		history := scopedHistory{store: s.history, roots: historyRoots(s.sessionDocsets(id))}
+		history := scopedHistory{store: s.history, liveQuery: func() HistoryQuery { return s.historyQuery(id) }}
 		if canAdmin && s.writeLog != nil {
 			historyDir := filepath.Join(s.config.DataDir, "history")
 			if s.config.DataDir == "" {
@@ -1399,8 +1475,14 @@ func directMarker(fsys vfs.FileSystem, p string) bool {
 }
 
 func (s *Server) sessionMetaFilters(id Identity) []meta.Filter {
+	var filters []meta.Filter
+	for _, provider := range s.metaFilterProviders {
+		filters = append(filters, provider.MetaFilters()...)
+	}
+	s = s.readView()
+	id = s.liveReadIdentity(id)
 	var out []meta.Filter
-	for _, f := range s.metaFilters {
+	for _, f := range filters {
 		nf := f
 		nf.Roots = nil
 		seen := map[string]bool{}
@@ -1583,7 +1665,9 @@ func (s *Server) ListenAndServe() error {
 			}
 			preparedRoutes = append(preparedRoutes, register)
 		}
-		preparedRoutes = append(preparedRoutes, s.dashboardRoutes(assets.Dashboard()))
+		frontend := assets.Dashboard()
+		s.warnIfDashboardMissing(frontend)
+		preparedRoutes = append(preparedRoutes, s.dashboardRoutes(frontend))
 	}
 	opts := []ssh.Option{
 		wish.WithAddress(fmt.Sprintf(":%d", s.config.Port)),
@@ -1701,7 +1785,7 @@ func (s *Server) ListenAndServe() error {
 				TLSKey:         s.config.TLSKey,
 				ClientCABundle: s.config.MTLS.CABundle,
 				HostKeyPath:    s.config.HostKeyPath,
-				SSHPort:        s.advertisedSSHPort(),
+				SSHPort:        s.config.AdvertisedSSHPort(),
 				Logger:         s.logger,
 				ExtraHandlers:  map[string]http.Handler{},
 			}
@@ -1719,6 +1803,7 @@ func (s *Server) ListenAndServe() error {
 			httpCfg.ExtraHandlers["/assets/openlore/app.css"] = appCSS
 			// Compatibility for existing login and permissions links.
 			httpCfg.ExtraHandlers["/assets/openlore.css"] = appCSS
+			httpCfg.ExtraHandlers["/assets/openlore/familjen-grotesk.woff2"] = staticAppAsset("font/woff2", webstyle.Familjen)
 			httpCfg.ExtraHandlers["/assets/openlore/outfit.woff2"] = staticAppAsset("font/woff2", webstyle.Outfit)
 			httpCfg.ExtraHandlers["/.well-known/openlore"] = http.HandlerFunc(s.openLoreMetadata)
 
@@ -1784,6 +1869,8 @@ func (s *Server) ListenAndServe() error {
 					}
 				}
 				httpCfg.ExtraHandlers[apiPath+"/"] = s.authMiddleware(s.transportMiddleware(api.Handler(apiPath), "http"), httpAuthRequired)
+				prefix := apiPath + "/docstore/"
+				httpCfg.ExtraHandlers[prefix] = s.authMiddleware(s.transportMiddleware(s.docstoreHandler(prefix), "http"), true)
 				s.logger.Info("HTTP API mounted", "path", apiPath, "http_port", s.config.HTTPPort)
 			}
 
@@ -1804,25 +1891,9 @@ func (s *Server) ListenAndServe() error {
 			}
 
 			if s.passkeys != nil {
-				// Build the HTTP base URL for the passkey shell command.
-				// If rp_origins are configured, use the first one as the base URL
-				// (handles TLS termination at a load balancer).
-				var baseURL string
-				if len(s.config.Passkeys.RPOrigins) > 0 {
-					baseURL = strings.TrimRight(s.config.Passkeys.RPOrigins[0], "/")
-				} else {
-					scheme := "http"
-					if s.config.TLSCert != "" {
-						scheme = "https"
-					}
-					baseURL = fmt.Sprintf("%s://localhost:%d", scheme, s.config.HTTPPort)
-					if s.config.Passkeys.RPID != "" && s.config.Passkeys.RPID != "localhost" {
-						baseURL = fmt.Sprintf("%s://%s", scheme, s.config.Passkeys.RPID)
-						if (scheme == "http" && s.config.HTTPPort != 80) || (scheme == "https" && s.config.HTTPPort != 443) {
-							baseURL = fmt.Sprintf("%s:%d", baseURL, s.config.HTTPPort)
-						}
-					}
-				}
+				// Links printed to agents use the advertised address, not the
+				// local listener (handles TLS termination at a load balancer).
+				baseURL := s.config.HTTPBaseURL()
 
 				passkeys.RegisterShellCommand(s.passkeys, baseURL)
 
@@ -1863,7 +1934,9 @@ func (s *Server) ListenAndServe() error {
 					if !ok {
 						id = s.anonymousIdentity()
 					}
-					page, err := s.history.Query(context.Background(), HistoryQuery{FileKey: filePath, Roots: historyRoots(s.sessionDocsets(id))})
+					query := s.historyQuery(id)
+					query.FileKey = filePath
+					page, err := s.history.Query(context.Background(), query)
 					if err != nil {
 						return nil, err
 					}
@@ -1889,7 +1962,7 @@ func (s *Server) ListenAndServe() error {
 				// Preserve published file links, while replacing the primary
 				// browser rather than adding a second competing interface.
 				lorePath := s.dashboardLorePath()
-				httpCfg.ExtraHandlers[lorePath] = dashboardShell(frontend)
+				httpCfg.ExtraHandlers[lorePath] = s.dashboardShell(frontend)
 				httpCfg.ExtraHandlers[lorePath+"/"] = s.dashboardLoreHandler(frontend)
 			}
 
@@ -2032,7 +2105,7 @@ func (s *Server) openLoreMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	routes := map[string]string{"legal": "/legal/"}
-	ssh := map[string]any{"port": s.advertisedSSHPort()}
+	ssh := map[string]any{"port": s.config.AdvertisedSSHPort()}
 	if s.config.HostKeyPath != "" {
 		routes["host_key"] = "/host-key"
 		ssh["host_key_url"] = "/host-key"

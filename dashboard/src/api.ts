@@ -1,10 +1,15 @@
 import type {
   Access,
+  AnalyticsProcessingStatus,
   ContextNode,
   FileResponse,
+  FilesResponse,
   HistoryResponse,
   Materialized,
   Session,
+  Setup,
+  Source,
+  SourceSnapshot,
   TreeResponse,
   Usage,
 } from "./types";
@@ -14,19 +19,26 @@ export class APIError extends Error {
     message: string,
     public status: number,
     public loginURL?: string,
+    /** Operator actions, in order, the server says unblock the dashboard. */
+    public nextSteps?: string[],
   ) {
     super(message);
   }
 }
 
-async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function request<T>(
+  path: string,
+  signal?: AbortSignal,
+  text = false,
+): Promise<T> {
   const response = await fetch(`/dashboard/api/${path}`, {
     credentials: "same-origin",
     signal,
     headers: { Accept: "application/json" },
   });
   if (!response.ok) {
-    let body: { error?: string; login_url?: string } = {};
+    let body: { error?: string; login_url?: string; next_steps?: string[] } =
+      {};
     try {
       body = await response.json();
     } catch {
@@ -38,9 +50,10 @@ async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
       body.error || `Request failed (${response.status})`,
       response.status,
       body.login_url,
+      body.next_steps,
     );
   }
-  return response.json() as Promise<T>;
+  return (text ? response.text() : response.json()) as Promise<T>;
 }
 async function absoluteRequest<T>(
   path: string,
@@ -66,6 +79,8 @@ export const api = {
   session: (signal?: AbortSignal) => request<Session>("session", signal),
   tree: (path: string, signal?: AbortSignal) =>
     request<TreeResponse>(`tree?${query({ path })}`, signal),
+  files: (path: string, signal?: AbortSignal) =>
+    request<FilesResponse>(`files?${query({ path })}`, signal),
   context: (path: string, signal?: AbortSignal) =>
     request<ContextNode>(`context?${query({ path })}`, signal),
   file: (path: string, signal?: AbortSignal) =>
@@ -74,8 +89,19 @@ export const api = {
     request<HistoryResponse>(`history?${query({ path, cursor })}`, signal),
   usage: (path: string, days: number, ratio: number, signal?: AbortSignal) =>
     request<Usage>(`usage?${query({ path, days, ratio })}`, signal),
+  analyticsStatus: (signal?: AbortSignal) =>
+    request<AnalyticsProcessingStatus>("analytics-status", signal),
   access: (path: string, signal?: AbortSignal) =>
     request<Access>(`access?${query({ path })}`, signal),
+  setup: (signal?: AbortSignal) => request<Setup>("setup", signal),
+  sources: (signal?: AbortSignal) => request<Source[]>("sources", signal),
+  sourceHistory: (store: string, signal?: AbortSignal) =>
+    request<SourceSnapshot[]>(
+      `sources?${query({ store, history: "true" })}`,
+      signal,
+    ),
+  sourceFile: (store: string, file: string, signal?: AbortSignal) =>
+    request<string>(`sources?${query({ store, file })}`, signal, true),
   aggregation: (
     name: string,
     path: string,

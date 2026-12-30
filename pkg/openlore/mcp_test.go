@@ -6,6 +6,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/aakarim/go-openlore/assets"
 	"github.com/aakarim/go-openlore/pkg/shell"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -53,9 +54,12 @@ func TestMCPToolAnnotations(t *testing.T) {
 				tools[tool.Name] = tool
 			}
 
-			shellTool, ok := tools["shell"]
+			shellTool, ok := tools["lore_bash"]
 			if !ok {
 				t.Fatal("shell tool is not registered")
+			}
+			if !strings.Contains(shellTool.Description, "heredoc") {
+				t.Error("shell tool description should document heredocs")
 			}
 			shellAnnotations := shellTool.Annotations
 			if shellAnnotations == nil {
@@ -98,6 +102,28 @@ func TestMCPToolAnnotations(t *testing.T) {
 	}
 }
 
+func TestMCPServerInfoVersionMatchesBuild(t *testing.T) {
+	server := NewMCPServer(NewFSAdapter(fstest.MapFS{}))
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(t.Context(), serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+	clientSession, err := client.Connect(t.Context(), clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	got := clientSession.InitializeResult().ServerInfo.Version
+	if want := assets.Version(); got != want {
+		t.Fatalf("MCP serverInfo.version = %q, want build version %q", got, want)
+	}
+}
+
 func TestMCPShellErrorClassification(t *testing.T) {
 	fs := NewFSAdapter(fstest.MapFS{
 		"docs/a.md": &fstest.MapFile{Data: []byte("hello\n")},
@@ -118,7 +144,7 @@ func TestMCPShellErrorClassification(t *testing.T) {
 	defer clientSession.Close()
 
 	result, err := clientSession.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:      "shell",
+		Name:      "lore_bash",
 		Arguments: map[string]any{"command": "echo structured-output; cat /does/not/exist"},
 	})
 	if err != nil {
@@ -158,7 +184,7 @@ func TestMCPShellErrorClassification(t *testing.T) {
 	}
 
 	result, err = clientSession.CallTool(t.Context(), &mcp.CallToolParams{
-		Name:      "shell",
+		Name:      "lore_bash",
 		Arguments: map[string]any{"command": "grep -c absent /docs/a.md"},
 	})
 	if err != nil {
@@ -193,11 +219,12 @@ func TestExecShellTranscriptPreservesStreams(t *testing.T) {
 		{name: "stdout only", command: "cat /docs/a.md", wantOutput: "hello\n", wantStdout: "hello\n"},
 		{name: "nonzero with stdout", command: "grep -c absent /docs/a.md", wantOutput: "0\n", wantStdout: "0\n", wantExit: 1},
 		{name: "stderr only", command: "cat /does/not/exist", wantOutput: "cat: /does/not/exist: open does/not/exist: file does not exist\n", wantStderr: "cat: /does/not/exist: open does/not/exist: file does not exist\n", wantExit: 1},
+		{name: "unsupported input redirection", command: "sha256sum < /docs/a.md", wantOutput: "parse error: input redirection '<' is not supported; use 'cat file | cmd'\n", wantStderr: "parse error: input redirection '<' is not supported; use 'cat file | cmd'\n", wantExit: 2},
 		{name: "exit code only", command: "false", wantExit: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			output, stdout, stderr, exitCode := execShellTranscript(sh, tc.command)
+			output, stdout, stderr, exitCode := execShellTranscript(t.Context(), sh, tc.command)
 			if exitCode != tc.wantExit {
 				t.Fatalf("exit code = %d, want %d", exitCode, tc.wantExit)
 			}

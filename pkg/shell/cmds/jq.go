@@ -19,12 +19,13 @@ func CmdJq(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 	compact := false
 	exitStatus := false
 	slurp := false
+	nullInput := false
 	var filter string
 	var files []string
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if strings.HasPrefix(a, "-") && len(a) > 1 && a[1] != '-' {
+		if strings.HasPrefix(a, "-") && len(a) > 1 && a[1] != '-' && (a[1] < '0' || a[1] > '9') {
 			for _, ch := range a[1:] {
 				switch ch {
 				case 'r':
@@ -35,6 +36,8 @@ func CmdJq(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 					exitStatus = true
 				case 's':
 					slurp = true
+				case 'n':
+					nullInput = true
 				}
 			}
 		} else if filter == "" {
@@ -49,7 +52,10 @@ func CmdJq(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 	}
 
 	var inputData []byte
-	if len(files) > 0 {
+	if nullInput {
+		// Evaluate once with null, without reading files or stdin.
+		inputData = []byte("null")
+	} else if len(files) > 0 {
 		p := ctx.Resolve(files[0])
 		var err error
 		inputData, err = ctx.FS().ReadFile(p)
@@ -70,7 +76,7 @@ func CmdJq(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 	}
 
 	var inputs []interface{}
-	if slurp {
+	if slurp && !nullInput {
 		// Parse all JSON values and wrap in array
 		dec := json.NewDecoder(strings.NewReader(inputStr))
 		for dec.More() {
@@ -190,6 +196,7 @@ const (
 	jqArith                             // +, -, *, /, %
 	jqAnd                               // and
 	jqOr                                // or
+	jqAlternative                       // //
 	jqNot                               // not
 	jqIf                                // if-then-else-end
 	jqTryCatch                          // try-catch
@@ -218,12 +225,15 @@ func jqParse(filter string) (*jqNode, error) {
 		return &jqNode{typ: jqIdentity}, nil
 	}
 	tokens := jqTokenize(filter)
-	node, _, err := jqParseExpr(tokens, 0)
+	node, pos, err := jqParseExpr(tokens, 0)
+	if err == nil && pos < len(tokens) {
+		return nil, fmt.Errorf("unexpected token %q", tokens[pos].value)
+	}
 	return node, err
 }
 
 type jqToken struct {
-	typ   string // "dot", "ident", "number", "string", "op", "lbracket", "rbracket", "lbrace", "rbrace", "pipe", "comma", "colon", "semi", "lparen", "rparen", "question"
+	typ   string // "dot", "ident", "number", "string", "op", "alternative", "lbracket", "rbracket", "lbrace", "rbrace", "pipe", "comma", "colon", "semi", "lparen", "rparen", "question"
 	value string
 }
 
@@ -232,9 +242,29 @@ func jqTokenize(filter string) []jqToken {
 	i := 0
 	for i < len(filter) {
 		ch := filter[i]
+		// A minus after a value is subtraction, not the sign of a number.
+		negativeNumber := ch == '-' && i+1 < len(filter) && filter[i+1] >= '0' && filter[i+1] <= '9'
+		if negativeNumber && len(tokens) > 0 {
+			prev := tokens[len(tokens)-1]
+			switch prev.typ {
+			case "dot", "dotdot", "number", "string", "rbracket", "rbrace", "rparen", "question":
+				negativeNumber = false
+			case "ident":
+				switch prev.value {
+				case "then", "else", "elif", "if", "and", "or", "try", "catch":
+					negativeNumber = len(tokens) < 2 || tokens[len(tokens)-2].typ != "dot"
+				default:
+					negativeNumber = false
+				}
+			}
+		}
 		switch {
 		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r':
 			i++
+		case ch == '#':
+			for i < len(filter) && filter[i] != '\n' {
+				i++
+			}
 		case ch == '.':
 			if i+1 < len(filter) && filter[i+1] == '.' {
 				tokens = append(tokens, jqToken{"dotdot", ".."})
@@ -294,7 +324,7 @@ func jqTokenize(filter string) []jqToken {
 			}
 			tokens = append(tokens, jqToken{"string", filter[i:j]})
 			i = j
-		case ch == '-' || (ch >= '0' && ch <= '9'):
+		case negativeNumber || (ch >= '0' && ch <= '9'):
 			j := i
 			if ch == '-' {
 				j++
@@ -332,9 +362,13 @@ func jqTokenize(filter string) []jqToken {
 			tokens = append(tokens, jqToken{"op", "*"})
 			i++
 		case ch == '/':
-			// Check if followed by another / for comment, otherwise operator
-			tokens = append(tokens, jqToken{"op", "/"})
-			i++
+			if i+1 < len(filter) && filter[i+1] == '/' {
+				tokens = append(tokens, jqToken{"alternative", "//"})
+				i += 2
+			} else {
+				tokens = append(tokens, jqToken{"op", "/"})
+				i++
+			}
 		case ch == '%':
 			tokens = append(tokens, jqToken{"op", "%"})
 			i++
@@ -385,18 +419,61 @@ func jqParsePipe(tokens []jqToken, pos int) (*jqNode, int, error) {
 }
 
 func jqParseComma(tokens []jqToken, pos int) (*jqNode, int, error) {
-	left, pos, err := jqParseComparison(tokens, pos)
+	left, pos, err := jqParseLogic(tokens, pos)
 	if err != nil {
 		return nil, pos, err
 	}
 
 	for pos < len(tokens) && tokens[pos].typ == "comma" {
 		pos++ // consume ,
-		right, newPos, err := jqParseComparison(tokens, pos)
+		right, newPos, err := jqParseLogic(tokens, pos)
 		if err != nil {
 			return nil, newPos, err
 		}
 		left = &jqNode{typ: jqComma, children: []*jqNode{left, right}}
+		pos = newPos
+	}
+
+	return left, pos, nil
+}
+
+func jqParseLogic(tokens []jqToken, pos int) (*jqNode, int, error) {
+	left, pos, err := jqParseAlternative(tokens, pos)
+	if err != nil {
+		return nil, pos, err
+	}
+
+	for pos < len(tokens) && tokens[pos].typ == "ident" && (tokens[pos].value == "and" || tokens[pos].value == "or") {
+		op := tokens[pos].value
+		pos++
+		right, newPos, err := jqParseAlternative(tokens, pos)
+		if err != nil {
+			return nil, newPos, err
+		}
+		if op == "and" {
+			left = &jqNode{typ: jqAnd, children: []*jqNode{left, right}}
+		} else {
+			left = &jqNode{typ: jqOr, children: []*jqNode{left, right}}
+		}
+		pos = newPos
+	}
+
+	return left, pos, nil
+}
+
+func jqParseAlternative(tokens []jqToken, pos int) (*jqNode, int, error) {
+	left, pos, err := jqParseComparison(tokens, pos)
+	if err != nil {
+		return nil, pos, err
+	}
+
+	for pos < len(tokens) && tokens[pos].typ == "alternative" {
+		pos++
+		right, newPos, err := jqParseComparison(tokens, pos)
+		if err != nil {
+			return nil, newPos, err
+		}
+		left = &jqNode{typ: jqAlternative, children: []*jqNode{left, right}}
 		pos = newPos
 	}
 
@@ -411,32 +488,15 @@ func jqParseComparison(tokens []jqToken, pos int) (*jqNode, int, error) {
 
 	for pos < len(tokens) && tokens[pos].typ == "op" {
 		op := tokens[pos].value
-		if op == "==" || op == "!=" || op == "<" || op == ">" || op == "<=" || op == ">=" {
-			pos++
-			right, newPos, err := jqParseArith(tokens, pos)
-			if err != nil {
-				return nil, newPos, err
-			}
-			left = &jqNode{typ: jqComparison, value: op, children: []*jqNode{left, right}}
-			pos = newPos
-		} else {
+		if op != "==" && op != "!=" && op != "<" && op != ">" && op != "<=" && op != ">=" {
 			break
 		}
-	}
-
-	// Handle "and" / "or" keywords
-	for pos < len(tokens) && tokens[pos].typ == "ident" && (tokens[pos].value == "and" || tokens[pos].value == "or") {
-		op := tokens[pos].value
 		pos++
 		right, newPos, err := jqParseArith(tokens, pos)
 		if err != nil {
 			return nil, newPos, err
 		}
-		if op == "and" {
-			left = &jqNode{typ: jqAnd, children: []*jqNode{left, right}}
-		} else {
-			left = &jqNode{typ: jqOr, children: []*jqNode{left, right}}
-		}
+		left = &jqNode{typ: jqComparison, value: op, children: []*jqNode{left, right}}
 		pos = newPos
 	}
 
@@ -823,7 +883,7 @@ func jqParseObject(tokens []jqToken, pos int) (*jqNode, int, error) {
 		// Colon and value
 		if pos < len(tokens) && tokens[pos].typ == "colon" {
 			pos++
-			valExpr, newPos, err := jqParseComparison(tokens, pos)
+			valExpr, newPos, err := jqParseLogic(tokens, pos)
 			if err != nil {
 				return nil, newPos, err
 			}
@@ -1129,6 +1189,22 @@ func jqEval(node *jqNode, input interface{}) ([]interface{}, error) {
 		l := len(leftVals) > 0 && jqIsTruthy(leftVals[0])
 		r := len(rightVals) > 0 && jqIsTruthy(rightVals[0])
 		return []interface{}{l || r}, nil
+
+	case jqAlternative:
+		leftVals, err := jqEval(node.children[0], input)
+		if err != nil {
+			return nil, err
+		}
+		results := make([]interface{}, 0, len(leftVals))
+		for _, value := range leftVals {
+			if jqIsTruthy(value) {
+				results = append(results, value)
+			}
+		}
+		if len(results) > 0 {
+			return results, nil
+		}
+		return jqEval(node.children[1], input)
 
 	case jqNot:
 		return []interface{}{!jqIsTruthy(input)}, nil

@@ -2,7 +2,9 @@ package openlore
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -17,13 +19,40 @@ import (
 	"time"
 
 	"github.com/aakarim/go-openlore/internal/analytics"
+	"github.com/aakarim/go-openlore/internal/config"
 	"github.com/aakarim/go-openlore/internal/webstyle"
 	"github.com/aakarim/go-openlore/pkg/vfs"
 )
 
+const analyticsContentBoundaryVersion = 1
+
 type analyticsPlugin struct {
 	service *analytics.Service
 	server  *Server
+}
+
+func canonicalFilePatterns(patterns []string) []string {
+	patterns = append([]string{}, patterns...)
+	sort.Strings(patterns)
+	canonical := patterns[:0]
+	for _, pattern := range patterns {
+		if len(canonical) == 0 || canonical[len(canonical)-1] != pattern {
+			canonical = append(canonical, pattern)
+		}
+	}
+	return canonical
+}
+
+func analyticsContentBoundary(files config.FilesConfig) string {
+	files.Allowed = canonicalFilePatterns(files.Allowed)
+	files.Denied = canonicalFilePatterns(files.Denied)
+	files.Ignore = canonicalFilePatterns(files.Ignore)
+	encoded, _ := json.Marshal(struct {
+		Version int                `json:"version"`
+		Files   config.FilesConfig `json:"files"`
+	}{Version: analyticsContentBoundaryVersion, Files: files})
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
 }
 
 // analyticsInternalRoots maps configured host storage to content paths. Do not
@@ -94,7 +123,17 @@ func (p *analyticsPlugin) PostCommitMiddleware() []PostCommitMiddleware {
 func (p *analyticsPlugin) observeWrites(next PostCommitHandler) PostCommitHandler {
 	return func(ctx context.Context, info CommitInfo) error {
 		writer := classifyAttribution(info.Attribution)
-		for _, leaf := range info.ChangeSet.Leaves() {
+		leaves := info.ChangeSet.Leaves()
+		moves, sources := map[int]string{}, map[int]bool{}
+		for _, move := range info.ChangeSet.Moves {
+			moves[move.To] = vfs.CleanPath(leaves[move.From].Target)
+			sources[move.From] = true
+		}
+		for i, leaf := range leaves {
+			if sources[i] {
+				p.service.EnqueueFacts(leaf.Target)
+				continue
+			}
 			if leaf.Action != vfs.ChangeActionWrite && leaf.Action != vfs.ChangeActionRemove && leaf.Action != vfs.ChangeActionRemoveAll {
 				continue
 			}
@@ -112,12 +151,19 @@ func (p *analyticsPlugin) observeWrites(next PostCommitHandler) PostCommitHandle
 			}
 			fields := map[string]any{"path": vfs.CleanPath(leaf.Target), "docset": p.docsetForPath(leaf.Target), "action": action, "writer": string(writer), "actor_kind": string(writer), "commit_id": info.ID, "commit_hash": info.Hash}
 			if leaf.Write != nil {
-				fields["content_hash"] = leafAfterHash(info.Leaves, leaf.Target)
-				if fields["content_hash"] == "" {
-					fields["content_hash"] = hashContent(leaf.Write.Bytes)
+				fields["content_hash"] = hashContent(leaf.Write.Bytes)
+				if leaf.Write.Generated {
+					fields["generated"] = true
+					// Observe refresh content in leaf order, after any move. The
+					// commit-time scalar inventory is coalesced by path and cannot
+					// safely establish the content of a moved occupant on replay.
+					fields["after"] = p.service.ComputeScalars(leaf.Target, leaf.Write.Bytes).Scalars
 				}
 			} else {
 				fields["content_hash"] = ""
+			}
+			if from, ok := moves[i]; ok {
+				fields["action"], fields["from"] = "move", from
 			}
 			event := analytics.Event{ID: analytics.NewID(), Time: time.Now().UTC(), Type: "doc.write", Principal: info.Attribution.Principal, Actor: info.Attribution.Actor, Transport: info.Attribution.Extra["transport"], SessionID: info.Attribution.Extra["session_id"], ClientSessionID: info.Attribution.Extra["client_session_id"], RemoteAddr: info.Attribution.Extra["remote_addr"], InvocationID: info.Attribution.Extra["invocation_id"], ParentID: info.Attribution.Extra["parent_id"], Fields: fields}
 			p.service.Record(ctx, event)
@@ -125,14 +171,6 @@ func (p *analyticsPlugin) observeWrites(next PostCommitHandler) PostCommitHandle
 		}
 		return next(ctx, info)
 	}
-}
-func leafAfterHash(leaves []LeafRecord, target string) string {
-	for _, leaf := range leaves {
-		if vfs.CleanPath(leaf.Target) == vfs.CleanPath(target) {
-			return leaf.AfterHash
-		}
-	}
-	return ""
 }
 func (p *analyticsPlugin) docsetForPath(target string) string {
 	if p.server != nil && p.server.auth != nil {
@@ -242,6 +280,12 @@ func queryParams(r *http.Request) analytics.Params {
 			p.Extra[k] = v[0]
 		}
 	}
+	// A positional line map covers the whole file. Normalize the limit here
+	// so neither HTTP pagination nor its HTML controls can truncate the map.
+	name := r.PathValue("name")
+	if p.Extra["order"] == "position" && (name == "least-used-lines" || name == "most-used-lines") {
+		p.Limit = 0
+	}
 	return p
 }
 
@@ -349,14 +393,8 @@ func (p *analyticsPlugin) runAggregation(r *http.Request, name string) (analytic
 		if !p.service.Started() || !p.service.HasDurableViews() {
 			return p.service.Registry().RunWithSource(r.Context(), name, params, p.server.DashboardEventSource(id, prefix), p.scopedFacts(r))
 		}
-		key := fmt.Sprintf("v1:%s:%s:%d:%d:%#v", p.server.analyticsPolicyKey(id), name, int64(params.Until.Sub(params.Since)/time.Second), params.Limit, params.Extra)
-		return p.service.DashboardMaterialized(r.Context(), key, func(ctx context.Context) (analytics.Materialized, error) {
-			now := time.Now()
-			jobParams := params
-			jobParams.Until = now
-			jobParams.Since = now.Add(-params.Until.Sub(params.Since))
-			return p.service.Registry().RunWithSource(ctx, name, jobParams, p.server.DashboardEventSource(id, prefix), p.scopedFacts(r))
-		})
+		scope := fmt.Sprintf("v2:%s:%s:%#v", p.server.analyticsPolicyKey(id), name, params.Extra)
+		return p.service.DashboardMaterialized(r.Context(), scope, name, params, p.server.DashboardEventSource(id, prefix), p.scopedFacts(r))
 	}
 	return p.service.Registry().Run(r.Context(), name, params, analytics.RunOptions{Fresh: r.URL.Query().Get("fresh") == "true"})
 }

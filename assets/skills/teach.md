@@ -11,7 +11,7 @@ stop and wait for the person's answer. Open with:
 
 > 👋📜 **Welcome to OpenLore!**
 >
-> OpenLore is a minimal, customisable, agent-native knowledge base that keeps
+> OpenLore is a minimal, customisable, agent-native knowledge repository that keeps
 > your context current and inspectable.
 
 Then ask the initial question and wait:
@@ -48,37 +48,45 @@ Then ask the initial question again (options A and B).
 1. Ask for the server address and SSH port if they have not given them.
    Default port: 2222 (openlore.sh uses 22).
 2. Verify the connection:
-   ```bash
-   ssh -p 2222 <address>
+   ```shell
+   ssh {{ ssh_target }}
    ```
 3. Show them how to explore:
-   ```bash
+   ```shell
    tree -L 2 /          # list all documentation
-   grep -r "term" /docs # search across docs
-   cat /docs/README.md  # read a file
+   lore docsets         # mounts and access levels
+   grep -r "term" /     # search across docs
+   cat <path>           # read a file
    help                 # full command list
    ```
 4. Offer to onboard their agents. The server carries its own instructions —
    fetch and follow them:
-   ```bash
-   ssh -p 2222 <address> openlore-skill  # portable Agent Skills file
-   ssh -p 2222 <address> agents          # AGENTS.md snippet
+   ```shell
+   ssh {{ ssh_target }} openlore-skill  # portable Agent Skills file
+   ssh {{ ssh_target }} agents          # AGENTS.md snippet
    ```
 5. Finish with a short ✅ plain-language summary of what now works.
 
 ## If they choose A — set up a new Lore server
 
-The `setup` skill creates and locally verifies a deployable OpenLore project,
-one question at a time. Fetch it and follow it now:
+Explain that the first step is a knowledge repository: a local folder holding
+the server's settings and access policy. `lore init <team-slug>-lore` creates
+the folder and a default `openlore.yml`; it does not start or deploy a server.
 
-```bash
+The `setup` skill asks for the team name and location, installs the official
+`lore` client if needed, then runs `lore init` to create that repository before
+customising and locally verifying a deployable OpenLore project. Do not create
+the folder or hand-write `openlore.yml` here; let `setup` collect the answers
+and run init once. Fetch it and follow it now:
+
+```shell
 ssh openlore.sh setup
 ```
 
 Then stop here — the `setup` skill takes over. After it, `onboarding` adds
 identities and `deploy` shares the server with the team:
 
-```bash
+```shell
 ssh openlore.sh onboarding
 ssh openlore.sh deploy
 ```
@@ -88,7 +96,7 @@ ssh openlore.sh deploy
 Every guide ships on the server itself. Fetch what the moment needs instead of
 keeping it all in context:
 
-```bash
+```shell
 ssh <address> skills      # list every guide the server carries
 ssh <address> <name>      # fetch one, e.g. passkeys, upgrade, deploy-fly
 ```

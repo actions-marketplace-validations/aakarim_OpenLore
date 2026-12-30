@@ -1,6 +1,7 @@
 package openlore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/aakarim/go-openlore/internal/config"
-	"github.com/aakarim/go-openlore/pkg/rules"
 	"github.com/aakarim/go-openlore/pkg/shell"
 	"github.com/aakarim/go-openlore/pkg/shell/cmds"
 	"github.com/aakarim/go-openlore/pkg/vfs"
@@ -197,6 +197,37 @@ func TestConfigAdminWithoutWritableDocsetCanUseConfigWriteVerbs(t *testing.T) {
 	}
 }
 
+// Regression for OPE-46: config administrators get a configViewFS layer, which
+// must forward atomic change sets so `mv` works instead of failing with
+// "operation not supported".
+func TestConfigAdminCanMoveFiles(t *testing.T) {
+	auth := initialRulesAuth()
+	auth.Rules = nil
+	auth.Roles["writer"] = config.RoleSpec{Allow: config.CapabilityRules{Capabilities: []string{"lore:config:edit"}}}
+	server, root := bootRulesServer(t, auth, nil)
+	if err := os.WriteFile(filepath.Join(root, "docs", "a.md"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := server.identityForName("alice")
+	if !ok {
+		t.Fatal("alice identity not found")
+	}
+	var out, errOut bytes.Buffer
+	if code := server.buildSessionShell(id).ExecPipeline("mv /docs/a.md /docs/b.md", &out, &errOut, nil); code != 0 {
+		t.Fatalf("mv exit = %d, stderr = %q", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs", "a.md")); !os.IsNotExist(err) {
+		t.Fatalf("source still exists: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "docs", "b.md")); err != nil || string(data) != "one\n" {
+		t.Fatalf("destination = %q, %v", data, err)
+	}
+	errOut.Reset()
+	if code := server.buildSessionShell(id).ExecPipeline("mv /docs/b.md /opt/openlore/lore.json", &out, &errOut, nil); code == 0 {
+		t.Fatalf("move onto the live config succeeded; stderr = %q", errOut.String())
+	}
+}
+
 func TestWriteLogPersistsStructuredAttribution(t *testing.T) {
 	dir := t.TempDir()
 	store := NewJSONLHistoryStore(dir)
@@ -244,6 +275,21 @@ func TestConfigViewValidatesBeforePersistAndReloadsExplicitly(t *testing.T) {
 	if _, ok := s.findAuthIdentity("bot"); !ok {
 		t.Fatal("reload did not activate persisted config")
 	}
+	// Missing backing files must not disclose the host config location through
+	// the synthetic config mount, and must retain their missing-file cause.
+	if err := os.Remove(authPath); err != nil {
+		t.Fatal(err)
+	}
+	for operation, run := range map[string]func() error{
+		"read":         func() error { _, err := fsys.ReadFile(authConfigVFSPath); return err },
+		"bounded read": func() error { _, err := fsys.ReadFileBounded(authConfigVFSPath, 1024); return err },
+		"stat":         func() error { _, err := fsys.Stat(authConfigVFSPath); return err },
+		"write":        func() error { _, err := fsys.WriteFileAtomic(authConfigVFSPath, b, vfs.WriteOpts{}); return err },
+	} {
+		if err := run(); !os.IsNotExist(err) || strings.Contains(err.Error(), filepath.Dir(authPath)) {
+			t.Fatalf("%s: want missing-file cause without host path, got %v", operation, err)
+		}
+	}
 	revoked := *next
 	revoked.Roles = map[string]config.RoleSpec{"admin": {}}
 	writeAuthFixture(t, authPath, &revoked)
@@ -262,20 +308,10 @@ func TestLiveAuthRejectsServerDerivedPolicyChanges(t *testing.T) {
 	auth := &config.AuthConfig{Docsets: map[string]config.DocsetSpec{"docs": {Paths: []config.PathMapping{{Source: "/docs", Display: "/docs"}}}}}
 	s := &Server{auth: auth, authEnforced: true, grants: newGrantRegistry()}
 	next := *auth
-	next.Docsets = map[string]config.DocsetSpec{"other": {Paths: []config.PathMapping{{Source: "/other", Display: "/other"}}}}
-	if err := s.validateLiveAuthCandidate(&next); err == nil || !strings.Contains(err.Error(), "restart") {
-		t.Fatalf("docset change accepted: %v", err)
-	}
 	keyless := true
-	next = *auth
 	next.AllowKeyless = &keyless
 	if err := s.validateLiveAuthCandidate(&next); err == nil || !strings.Contains(err.Error(), "restart") {
 		t.Fatalf("posture change accepted: %v", err)
-	}
-	next = *auth
-	next.Rules = map[string]rules.RuleSpec{"limit": {Use: "size/lines", Match: []string{"**"}, With: map[string]any{"max": 10}}}
-	if err := s.validateLiveAuthCandidate(&next); err == nil || !strings.Contains(err.Error(), "restart") {
-		t.Fatalf("top-level rule change accepted: %v", err)
 	}
 }
 

@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +26,7 @@ import (
 	"github.com/aakarim/go-openlore/internal/analytics"
 	"github.com/aakarim/go-openlore/internal/config"
 	"github.com/aakarim/go-openlore/internal/passkeys"
+	"github.com/aakarim/go-openlore/pkg/shell"
 	"github.com/aakarim/go-openlore/pkg/vfs"
 )
 
@@ -213,7 +217,7 @@ func dashboardRequest(h http.Handler, method, endpoint, token string) *httptest.
 
 func TestDashboardAuthenticationAndReadOnlyMethods(t *testing.T) {
 	s, mux, token := newDashboardTestServer(t)
-	for _, endpoint := range []string{"session", "tree", "context", "file", "raw", "history", "access", "usage"} {
+	for _, endpoint := range []string{"session", "tree", "files", "context", "file", "raw", "history", "access", "usage", "analytics-status"} {
 		t.Run(endpoint, func(t *testing.T) {
 			for _, supplied := range []string{"", "invalid"} {
 				w := dashboardRequest(mux, "GET", "/dashboard/api/"+endpoint+"?path=/public/other.md", supplied)
@@ -238,6 +242,121 @@ func TestDashboardAuthenticationAndReadOnlyMethods(t *testing.T) {
 	}
 }
 
+func TestDashboardReadinessNamesTheNextStep(t *testing.T) {
+	s, _, _ := newDashboardTestServer(t)
+	s.config.HTTPPort = 8080
+	s.config.Port = 2222
+	s.config.Passkeys.RPOrigins = []string{"http://docs.example.com/"}
+
+	expect := func(got DashboardReadiness, reason string, steps ...string) {
+		t.Helper()
+		if got.Ready || !strings.Contains(got.Reason, reason) || len(got.NextSteps) != len(steps) {
+			t.Fatalf("readiness %+v; want reason~%q and %d steps", got, reason, len(steps))
+		}
+		for i, step := range steps {
+			if !strings.Contains(got.NextSteps[i], step) {
+				t.Fatalf("step %d = %q; want it to mention %q", i+1, got.NextSteps[i], step)
+			}
+		}
+	}
+	// Each state names only the one thing that blocks it, in the order an
+	// operator fixes them.
+	s.config.HTTPPort = 0
+	expect(s.dashboardReadiness(true), "HTTP is disabled", "http_port: 8080")
+	s.config.HTTPPort = 8080
+	expect(s.dashboardReadiness(false), "not included in this build", "make distribution")
+	s.authEnforced = false
+	expect(s.dashboardReadiness(true), "no authentication is configured", "auth_file: ./lore.json")
+	s.authEnforced = true
+	// Passkeys are on by default: the fix is undoing an explicit opt-out.
+	expect(s.dashboardReadiness(true), "turned off", "remove `passkeys.enabled: false`")
+
+	pk, err := passkeys.New(passkeys.Config{RPID: "localhost", RPOrigins: []string{"http://localhost"}, PasskeysFile: t.TempDir() + "/passkeys.json", SessionTTL: time.Hour}, []byte("key"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.passkeys = pk
+	// Registering a passkey is a guide: register over SSH as an existing
+	// identity, open the link at an allowed origin, then sign in.
+	got := s.dashboardReadiness(true)
+	expect(got, "no passkey is registered",
+		"ssh -p 2222 docs.example.com passkey register --identity alice",
+		"http://docs.example.com/",
+		"http://docs.example.com/dashboard/")
+	if got.URL != "http://docs.example.com/dashboard/" {
+		t.Fatalf("dashboard URL did not follow rp_origins: %q", got.URL)
+	}
+	// Without any identity the guide starts by creating one.
+	s.auth.Identities = nil
+	expect(s.dashboardReadiness(true), "no passkey is registered",
+		"openlore identity add --name <identity>",
+		"passkey register --identity <identity>",
+		"rp_origins",
+		"sign in")
+
+	// A credential persisted by an earlier run counts: readiness reads the
+	// same store the login page does.
+	registered := filepath.Join(t.TempDir(), "passkeys.json")
+	if err := os.WriteFile(registered, []byte(`{"credentials":[{"name":"laptop","identity":"alice"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s.passkeys, err = passkeys.New(passkeys.Config{RPID: "localhost", RPOrigins: []string{"http://localhost"}, PasskeysFile: registered, SessionTTL: time.Hour}, []byte("key"), nil); err != nil {
+		t.Fatal(err)
+	}
+	got = s.dashboardReadiness(true)
+	if !got.Ready || got.Reason != "" || len(got.NextSteps) != 0 {
+		t.Fatalf("registered passkey did not make the dashboard ready: %+v", got)
+	}
+}
+
+func TestDashboardErrorsCarryNextStepsOnlyWhenSignInIsImpossible(t *testing.T) {
+	s, mux, _ := newDashboardTestServer(t)
+	s.config.HTTPPort = 8080
+	type errorBody struct {
+		Error     string   `json:"error"`
+		LoginURL  string   `json:"login_url"`
+		NextSteps []string `json:"next_steps"`
+	}
+	decode := func(w *httptest.ResponseRecorder) errorBody {
+		t.Helper()
+		if !strings.Contains(w.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("error body is not JSON: %q", w.Header().Get("Content-Type"))
+		}
+		var body errorBody
+		if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decoding %q: %v", w.Body.String(), err)
+		}
+		return body
+	}
+
+	// Auth on, passkeys off: a browser cannot sign in, so no login_url.
+	w := dashboardRequest(mux, "GET", "/dashboard/api/session", "")
+	body := decode(w)
+	if w.Code != 401 || body.LoginURL != "" || len(body.NextSteps) != 1 || !strings.Contains(body.NextSteps[0], "passkeys.enabled: false") {
+		t.Fatalf("passkey-less 401 = %d %+v", w.Code, body)
+	}
+
+	// Passkeys on: the login page explains registration itself.
+	pk, err := passkeys.New(passkeys.Config{RPID: "localhost", RPOrigins: []string{"http://localhost"}, PasskeysFile: t.TempDir() + "/passkeys.json", SessionTTL: time.Hour}, []byte("key"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.passkeys = pk
+	w = dashboardRequest(mux, "GET", "/dashboard/api/session", "")
+	body = decode(w)
+	if w.Code != 401 || body.LoginURL != "/passkey/login" || body.NextSteps != nil {
+		t.Fatalf("sign-in-capable 401 = %d %+v", w.Code, body)
+	}
+
+	// No auth file at all.
+	s.authEnforced = false
+	w = dashboardRequest(mux, "GET", "/dashboard/api/session", "")
+	body = decode(w)
+	if w.Code != 404 || len(body.NextSteps) != 1 || !strings.Contains(body.NextSteps[0], "auth_file: ./lore.json") {
+		t.Fatalf("authless 404 = %d %+v", w.Code, body)
+	}
+}
+
 func TestShellAnalyticsRequiresLiveAdministrativeCapability(t *testing.T) {
 	s, _, _ := newDashboardTestServer(t)
 	disabled := false
@@ -253,34 +372,45 @@ func TestShellAnalyticsRequiresLiveAdministrativeCapability(t *testing.T) {
 	}
 	id.Scopes = []string{ScopeFull}
 	sh := s.buildSessionShell(id)
-	check := func(want bool) {
+	// check runs analytics status; want "" expects success, otherwise the
+	// denial must name the failed condition and must not blame the token scope
+	// unless the scope is what failed.
+	check := func(sh *shell.Shell, want string) {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if code := sh.Exec("analytics status", &out, &errOut, nil); (code == 0) != want {
-			t.Fatalf("allowed=%v: %d %s %s", want, code, out.String(), errOut.String())
+		code := sh.Exec("analytics status", &out, &errOut, nil)
+		if want == "" {
+			if code != 0 {
+				t.Fatalf("want allowed: %d %s %s", code, out.String(), errOut.String())
+			}
+			return
+		}
+		if code == 0 || !strings.Contains(errOut.String(), want) {
+			t.Fatalf("want denial %q: %d %s %s", want, code, out.String(), errOut.String())
+		}
+		if !strings.Contains(want, "token scope") && strings.Contains(errOut.String(), "token scope") {
+			t.Fatalf("full-scope denial blamed the token scope: %s", errOut.String())
 		}
 	}
 	s.auth.Roles["reader"] = config.RoleSpec{Allow: config.CapabilityRules{Capabilities: []string{"lore:analytics:view"}}}
-	check(false)
+	check(sh, "role(s) reader lack capability lore:analytics:admin")
 	s.auth.Roles["reader"] = config.RoleSpec{Allow: config.CapabilityRules{Capabilities: []string{"lore:analytics:admin"}}}
-	check(true)
+	check(sh, "")
 	id.Scopes = []string{ScopeRead}
 	readShell := s.buildSessionShell(id)
-	if readShell.AnalyticsAdminAllowed() {
-		t.Fatal("read token granted global administration")
-	}
+	check(readShell, "token scope is read (full scope required)")
 	s.auth.Roles["reader"] = config.RoleSpec{
 		Allow: config.CapabilityRules{Capabilities: []string{"lore:analytics:admin"}},
 		Deny:  config.CapabilityRules{Capabilities: []string{"lore:analytics:admin"}},
 	}
-	check(false)
+	check(sh, "role reader denies capability lore:analytics:admin")
 	s.auth.Roles["reader"] = config.RoleSpec{}
-	check(false)
+	check(sh, "lack capability lore:analytics:admin")
 }
 
 func TestDashboardScopesFilesFactsAndHistory(t *testing.T) {
 	s, mux, token := newDashboardTestServer(t)
-	for _, endpoint := range []string{"tree", "context", "file", "raw", "history", "access", "usage"} {
+	for _, endpoint := range []string{"tree", "files", "context", "file", "raw", "history", "access", "usage"} {
 		for _, target := range []string{"/secret/top.txt", "/public/private/secret.md", "/docs/private/secret.md"} {
 			w := dashboardRequest(mux, "GET", "/dashboard/api/"+endpoint+"?path="+url.QueryEscape(target), token)
 			if w.Code != 404 || strings.Contains(w.Body.String(), "SENSITIVE") {
@@ -414,6 +544,107 @@ func TestDashboardPreviewRawAndTimeline(t *testing.T) {
 	w = dashboardRequest(mux, "GET", "/dashboard/api/history?path=/public/other.md", token)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"action":"create"`) || !strings.Contains(w.Body.String(), `"hash":"hash-1"`) || !strings.Contains(w.Body.String(), `"attribution":"alice"`) {
 		t.Fatalf("timeline JSON is missing metadata: %s", w.Body.String())
+	}
+}
+
+func TestDashboardFilesListsReadableScopeFlat(t *testing.T) {
+	s, mux, token := newDashboardTestServer(t)
+	type listing struct {
+		Path      string          `json:"path"`
+		Entries   []dashboardFile `json:"entries"`
+		Truncated bool            `json:"truncated"`
+	}
+	list := func(target string) (int, listing) {
+		t.Helper()
+		w := dashboardRequest(mux, "GET", "/dashboard/api/files?path="+url.QueryEscape(target), token)
+		var got listing
+		if w.Code == 200 {
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w.Code, got
+	}
+	code, got := list("/")
+	if code != 200 || got.Truncated {
+		t.Fatalf("workspace listing: %d truncated=%v", code, got.Truncated)
+	}
+	var paths []string
+	for _, entry := range got.Entries {
+		paths = append(paths, entry.Path)
+		if entry.Name != path.Base(entry.Path) {
+			t.Fatalf("name %q does not match %q", entry.Name, entry.Path)
+		}
+		if strings.Contains(entry.Path, "private") || strings.Contains(entry.Path, "secret") {
+			t.Fatalf("listing leaked a carved-out docset: %q", entry.Path)
+		}
+	}
+	want := []string{"/public/other.md", "/public/payload.html", "/public/read me.md"}
+	if !slices.Equal(paths, want) {
+		t.Fatalf("files = %q, want %q (sorted, files only, no directories)", paths, want)
+	}
+	// A file is not a scope.
+	if code, _ := list("/public/other.md"); code != 404 {
+		t.Fatalf("file scope status %d", code)
+	}
+	// The listing stops at the cap and says so instead of claiming completeness.
+	files := fstest.MapFS{}
+	for i := range dashboardMaxFiles + 5 {
+		files[fmt.Sprintf("bulk/%05d.md", i)] = &fstest.MapFile{Data: []byte("x")}
+	}
+	s.merge.Mount("public", NewFSAdapter(files))
+	code, got = list("/public/bulk")
+	if code != 200 || !got.Truncated || len(got.Entries) != dashboardMaxFiles {
+		t.Fatalf("capped listing: %d truncated=%v entries=%d", code, got.Truncated, len(got.Entries))
+	}
+}
+
+func TestDashboardFolderIcons(t *testing.T) {
+	s, mux, token := newDashboardTestServer(t)
+	s.merge.Mount("public", NewFSAdapter(fstest.MapFS{
+		".lore/config.yaml":          {Data: []byte("version: 1\nicon: books\n")},
+		"research/.lore/config.yaml": {Data: []byte("version: 1\nicon: research\n")},
+		"research/nested/note.md":    {Data: []byte("nested")},
+		"plain/note.md":              {Data: []byte("plain")},
+		"empty/.lore/config.yaml":    {Data: []byte("version: 1\nicon: ''\n")},
+		"unknown/.lore/config.yaml":  {Data: []byte("version: 1\nicon: unknown\n")},
+		"invalid/.lore/config.yaml":  {Data: []byte("version: [\n")},
+		// Valid YAML beyond the read limit must fall back, not display its icon.
+		"oversized/.lore/config.yaml": {Data: []byte("version: 1\nicon: star\n#" + strings.Repeat("x", dashboardMaxBytes))},
+		"private/.lore/config.yaml":   {Data: []byte("version: 1\nicon: security\n")},
+		"note.md":                     {Data: []byte("file")},
+	}))
+	for _, tc := range []struct {
+		target string
+		want   map[string]string
+	}{
+		{"/", map[string]string{"public": "📚"}},
+		{"/public", map[string]string{"research": "🔬", "plain": "", "empty": "", "unknown": "", "invalid": "", "oversized": "", "note.md": ""}},
+		{"/public/research", map[string]string{"nested": ""}},
+	} {
+		w := dashboardRequest(mux, "GET", "/dashboard/api/tree?path="+tc.target, token)
+		var tree struct{ Entries []dashboardNode }
+		if err := json.Unmarshal(w.Body.Bytes(), &tree); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != 200 {
+			t.Fatalf("tree %s: %d %s", tc.target, w.Code, w.Body.String())
+		}
+		seen := map[string]string{}
+		for _, node := range tree.Entries {
+			if node.Name == "private" || node.Icon == "🔒" {
+				t.Fatalf("private folder metadata leaked: %+v", node)
+			}
+			if node.Name == ".lore" {
+				t.Fatalf("folder config should be listed in Setup, not the knowledge tree: %+v", node)
+			}
+			seen[node.Name] = node.Icon
+		}
+		for name, icon := range tc.want {
+			if got, ok := seen[name]; !ok || got != icon {
+				t.Errorf("%s/%s icon = %q (present %v), want %q", tc.target, name, got, ok, icon)
+			}
+		}
 	}
 }
 
@@ -597,6 +828,85 @@ func TestDashboardPollingPreservesFailedScan(t *testing.T) {
 	}
 	if fsys.count() != reads {
 		t.Fatal("polling retried the failed file")
+	}
+}
+
+func TestDashboardPollingDoesNotRescanOldReadyFacts(t *testing.T) {
+	s, mux, token := newDashboardTestServer(t)
+	dir := t.TempDir()
+	service, err := analytics.New(config.AnalyticsConfig{Dir: dir, Log: config.AnalyticsLogConfig{Compress: "none"}}, analytics.Deps{FS: s.merge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	service.SetKnowledgeScopes([]analytics.KnowledgeScope{{Name: "public", Root: "/public"}})
+	service.Start(context.Background())
+	s.analytics = service
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, status, err := service.IndexedFacts(context.Background(), "/public", 1)
+		if err == nil && status.Complete && !status.Updating {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("facts did not complete: %+v err=%v", status, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "aggregations.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE facts_scan_state SET completed_at=?`, time.Now().Add(-time.Hour).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := service.IndexedFacts(context.Background(), "/public", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := dashboardRequest(mux, "GET", "/dashboard/api/context?path=/public", token)
+	var node dashboardNode
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &node) != nil || node.Analytics == nil {
+		t.Fatalf("context response: %d %s", w.Code, w.Body.String())
+	}
+	if node.Analytics.State != "ready" || node.Analytics.Updating {
+		t.Fatalf("old facts were rescanned: %+v", node.Analytics)
+	}
+	after, _, err := service.IndexedFacts(context.Background(), "/public", 1)
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("facts changed after poll: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+func TestDashboardAnalyticsStatusReportsProcessedHistory(t *testing.T) {
+	s, mux, token := newDashboardTestServer(t)
+	service, err := analytics.New(config.AnalyticsConfig{Dir: t.TempDir(), Log: config.AnalyticsLogConfig{Compress: "none"}}, analytics.Deps{FS: s.merge})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	service.Start(context.Background())
+	s.analytics = service
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		w := dashboardRequest(mux, "GET", "/dashboard/api/analytics-status", token)
+		var body struct {
+			Activity analytics.ActivityStatus `json:"activity"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil {
+			t.Fatalf("status response: %d %s", w.Code, w.Body.String())
+		}
+		if body.Activity.State == "ready" && body.Activity.Complete {
+			if strings.Contains(w.Body.String(), "processed_since") {
+				t.Fatalf("complete history reported a partial boundary: %s", w.Body.String())
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("activity did not become ready: %s", w.Body.String())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -874,6 +1184,51 @@ func TestDashboardContextRestoresNodeCounterForRemovedChild(t *testing.T) {
 	}
 }
 
+func TestDashboardPWAIncludesAllViews(t *testing.T) {
+	for _, lorePath := range []string{"/lore", "/knowledge"} {
+		t.Run(lorePath, func(t *testing.T) {
+			s := &Server{config: config.Config{Passkeys: config.PasskeysConfig{LorePath: lorePath}}}
+			frontend := fstest.MapFS{"index.html": {Data: []byte("<!doctype html><html><head></head><body></body></html>")}}
+			mux := http.NewServeMux()
+			s.dashboardRoutes(frontend)(mux)
+			mux.Handle(lorePath+"/", s.dashboardLoreHandler(frontend))
+			for _, target := range []string{lorePath + "/", "/dashboard/?view=analytics", "/dashboard/?view=setup"} {
+				w := dashboardRequest(mux, "GET", target, "")
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `rel="manifest" href="`+lorePath+`/manifest.webmanifest"`) || !strings.Contains(w.Body.String(), `apple-mobile-web-app-capable`) {
+					t.Fatalf("%s missing install metadata: %d %s", target, w.Code, w.Body.String())
+				}
+				if !strings.Contains(w.Body.String(), `rel="apple-touch-icon" href="`+lorePath+`/apple-touch-icon.png" sizes="180x180"`) {
+					t.Fatalf("%s missing PNG Home Screen icon", target)
+				}
+			}
+			w := dashboardRequest(mux, "GET", lorePath+"/manifest.webmanifest", "")
+			var manifest struct {
+				Scope    string `json:"scope"`
+				StartURL string `json:"start_url"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &manifest); err != nil {
+				t.Fatalf("manifest intercepted by SPA: %v; body=%s", err, w.Body.String())
+			}
+			if manifest.Scope != "/" || manifest.StartURL != lorePath+"/" {
+				t.Fatalf("manifest excludes dashboard views or changes launch URL: %+v", manifest)
+			}
+			for target, contentType := range map[string]string{
+				"service-worker.js":    "text/javascript; charset=utf-8",
+				"app-icon.svg":         "image/svg+xml",
+				"apple-touch-icon.svg": "image/svg+xml",
+				"apple-touch-icon.png": "image/png",
+				"app-icon-192.png":     "image/png",
+				"app-icon-512.png":     "image/png",
+			} {
+				w := dashboardRequest(mux, "GET", lorePath+"/"+target, "")
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != contentType {
+					t.Fatalf("%s intercepted by SPA: %d %s", target, w.Code, w.Header().Get("Content-Type"))
+				}
+			}
+		})
+	}
+}
+
 func TestDashboardShellPreservesLinksAndRejectsWriteMethods(t *testing.T) {
 	s, mux, token := newDashboardTestServer(t)
 	frontend := fstest.MapFS{"index.html": {Data: []byte("<!doctype html><main id=dashboard></main>")}, "assets/app.js": {Data: []byte("/* built frontend */")}}
@@ -934,5 +1289,26 @@ func TestDashboardAnalyticsAliasUsesCanonicalScopedFacts(t *testing.T) {
 	}
 	if w.Code != 200 || len(result.Table.Rows) != 3 || result.Table.Rows[0][0] != "/public/other.md" || result.Table.Rows[1][0] != "/public/payload.html" || result.Table.Rows[2][0] != "/public/read me.md" {
 		t.Fatalf("alias facts must include three readable files, not the private child: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestWarnIfDashboardMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		frontend fs.FS
+		warn     bool
+	}{
+		{"backend-only", nil, true},
+		{"embedded", fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			s := &Server{logger: slog.New(slog.NewTextHandler(&logs, nil)), config: config.Config{HTTPPort: 8080}}
+			s.warnIfDashboardMissing(tc.frontend)
+			got := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "dashboard assets are not embedded")
+			if got != tc.warn {
+				t.Fatalf("warning logged = %v, want %v; logs: %q", got, tc.warn, logs.String())
+			}
+		})
 	}
 }

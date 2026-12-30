@@ -8,6 +8,7 @@ import (
 	"sort"
 	"syscall"
 
+	"github.com/aakarim/go-openlore/pkg/openlore/skillsremote"
 	"github.com/aakarim/go-openlore/pkg/vfs"
 )
 
@@ -22,7 +23,25 @@ type pathAlias struct {
 // authorization, hooks, changesets, and storage observe one path identity.
 type aliasFS struct {
 	vfs.FileSystem
-	aliases []pathAlias
+	aliases     []pathAlias
+	liveAliases func() []pathAlias
+}
+
+func newLiveAliasFS(base vfs.FileSystem, aliases func() []pathAlias) vfs.FileSystem {
+	a := &aliasFS{FileSystem: base, liveAliases: aliases}
+	if writable, ok := base.(vfs.WritableFS); ok {
+		return &writableAliasFS{aliasFS: a, inner: writable}
+	}
+	return a
+}
+
+func (a *aliasFS) currentAliases() []pathAlias {
+	if a.liveAliases == nil {
+		return a.aliases
+	}
+	aliases := a.liveAliases()
+	sort.Slice(aliases, func(i, j int) bool { return len(aliases[i].Alias) > len(aliases[j].Alias) })
+	return aliases
 }
 
 func newAliasFS(base vfs.FileSystem, aliases []pathAlias) vfs.FileSystem {
@@ -41,8 +60,9 @@ func newAliasFS(base vfs.FileSystem, aliases []pathAlias) vfs.FileSystem {
 // canonical maps p through the most-specific alias root.
 func (a *aliasFS) canonical(p string) (string, *pathAlias) {
 	clean := vfs.CleanPath(p)
-	for i := range a.aliases {
-		alias := &a.aliases[i]
+	aliases := a.currentAliases()
+	for i := range aliases {
+		alias := &aliases[i]
 		if pathWithinRoot(alias.Alias, clean) {
 			return replacePathRoot(clean, alias.Alias, alias.Target), alias
 		}
@@ -53,6 +73,20 @@ func (a *aliasFS) canonical(p string) (string, *pathAlias) {
 func (a *aliasFS) CanonicalPath(p string) string {
 	canonical, _ := a.canonical(p)
 	return canonical
+}
+
+func (a *aliasFS) SkillsRemoteClient() *skillsremote.Client {
+	if provider, ok := a.FileSystem.(interface{ SkillsRemoteClient() *skillsremote.Client }); ok {
+		return provider.SkillsRemoteClient()
+	}
+	return nil
+}
+
+func (a *aliasFS) SkillInstallationInfo(dir string) []map[string]any {
+	if provider, ok := a.FileSystem.(interface{ SkillInstallationInfo(string) []map[string]any }); ok {
+		return provider.SkillInstallationInfo(a.CanonicalPath(dir))
+	}
+	return nil
 }
 
 func (a *aliasFS) UpdateRemoteSkill(ctx context.Context, skillDir string) (string, string, error) {
@@ -84,6 +118,9 @@ func (a *aliasFS) Stat(p string) (*vfs.FileInfo, error) {
 		copy := *info
 		copy.FileName = path.Base(requested)
 		copy.FilePath = requested
+		if requested == alias.Alias {
+			copy.LinkTarget = alias.Target
+		}
 		return &copy, nil
 	}
 
@@ -123,9 +160,24 @@ func (a *aliasFS) ReadDir(p string) ([]vfs.FileInfo, error) {
 		return nil, err
 	}
 
+	// An exact alias path resolves to its target even when the canonical tree
+	// also has an entry with that name, so list it as the alias link.
+	out := make([]vfs.FileInfo, 0, len(entries)+len(children))
 	seen := make(map[string]bool, len(entries)+len(children))
 	for _, entry := range entries {
 		seen[entry.FileName] = true
+		childPath := path.Join(clean, entry.FileName)
+		if target, ok := a.exactAliasTarget(childPath); ok {
+			link, exists, err := a.aliasRootEntry(childPath, target)
+			if err != nil {
+				return nil, err
+			}
+			if exists {
+				out = append(out, link)
+			}
+			continue
+		}
+		out = append(out, entry)
 	}
 	for _, child := range children {
 		if seen[child] {
@@ -134,20 +186,35 @@ func (a *aliasFS) ReadDir(p string) ([]vfs.FileInfo, error) {
 		childPath := path.Join(clean, child)
 		entry := vfs.FileInfo{FileName: child, FilePath: childPath, Dir: true}
 		if target, ok := a.exactAliasTarget(childPath); ok {
-			info, statErr := a.FileSystem.Stat(target)
-			if statErr != nil {
-				if errors.Is(statErr, fs.ErrNotExist) {
-					continue
-				}
-				return nil, statErr
+			link, exists, err := a.aliasRootEntry(childPath, target)
+			if err != nil {
+				return nil, err
 			}
-			entry = *info
-			entry.FileName = child
-			entry.FilePath = childPath
+			if !exists {
+				continue
+			}
+			entry = link
 		}
-		entries = append(entries, entry)
+		out = append(out, entry)
 	}
-	return entries, nil
+	return out, nil
+}
+
+// aliasRootEntry describes the alias root at aliasPath as a link to target.
+// exists is false when the target does not exist.
+func (a *aliasFS) aliasRootEntry(aliasPath, target string) (entry vfs.FileInfo, exists bool, err error) {
+	info, err := a.FileSystem.Stat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return vfs.FileInfo{}, false, nil
+		}
+		return vfs.FileInfo{}, false, err
+	}
+	entry = *info
+	entry.FileName = path.Base(aliasPath)
+	entry.FilePath = aliasPath
+	entry.LinkTarget = target
+	return entry, true, nil
 }
 
 func (a *aliasFS) ReadFile(p string) ([]byte, error) {
@@ -174,7 +241,7 @@ func (a *aliasFS) ListXattrs(p string) ([]string, error) {
 
 func (a *aliasFS) hasAliasDescendant(parent string) bool {
 	parent = vfs.CleanPath(parent)
-	for _, alias := range a.aliases {
+	for _, alias := range a.currentAliases() {
 		if parent == "/" || pathWithinRoot(parent, alias.Alias) && parent != alias.Alias {
 			return true
 		}
@@ -185,8 +252,8 @@ func (a *aliasFS) hasAliasDescendant(parent string) bool {
 func (a *aliasFS) aliasChildren(parent string) []string {
 	parent = vfs.CleanPath(parent)
 	children := map[string]bool{}
-	for _, alias := range a.aliases {
-		if parent != "/" && !pathWithinRoot(parent, alias.Alias) {
+	for _, alias := range a.currentAliases() {
+		if alias.Alias == parent || parent != "/" && !pathWithinRoot(parent, alias.Alias) {
 			continue
 		}
 		rel := alias.Alias[1:]
@@ -208,7 +275,7 @@ func (a *aliasFS) aliasChildren(parent string) []string {
 
 func (a *aliasFS) exactAliasTarget(p string) (string, bool) {
 	clean := vfs.CleanPath(p)
-	for _, alias := range a.aliases {
+	for _, alias := range a.currentAliases() {
 		if alias.Alias == clean {
 			return alias.Target, true
 		}
@@ -250,7 +317,9 @@ func (a *writableAliasFS) AdmitChangeSet(cs vfs.ChangeSet) error {
 			cs.Changes[i].RemoveAll = &remove
 		}
 	}
-	cs.Target, _ = a.canonical(cs.Target)
+	if cs.Target != "" {
+		cs.Target, _ = a.canonical(cs.Target)
+	}
 	if cs.RemoveAll != nil {
 		remove := *cs.RemoveAll
 		remove.Opts = a.canonicalRemoveOpts(remove.Opts)

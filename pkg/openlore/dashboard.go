@@ -72,15 +72,23 @@ func (s *Server) dashboardAuth(next http.HandlerFunc) http.Handler {
 		w.Header().Set("Cache-Control", "private, no-store")
 		w.Header().Set("Vary", "Cookie, Authorization")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		// The shell is public, so a next step names config keys only,
+		// never file contents or paths.
 		if !s.authEnforced {
-			dashboardError(w, http.StatusNotFound, "dashboard requires configured authentication")
+			_, nextSteps := s.dashboardSignInBlocker()
+			dashboardErrorJSON(w, http.StatusNotFound, map[string]any{"error": "dashboard requires configured authentication", "next_steps": nextSteps})
 			return
 		}
 		id, ok := s.dashboardIdentity(r)
 		if !ok {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusUnauthorized)
-			dashboardJSON(w, map[string]string{"error": "authentication required", "login_url": "/passkey/login"})
+			if s.passkeys == nil {
+				// A bearer token still works, but a browser has no way to sign
+				// in, so do not send it to a login page that does not exist.
+				_, nextSteps := s.dashboardSignInBlocker()
+				dashboardErrorJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required", "next_steps": nextSteps})
+				return
+			}
+			dashboardErrorJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required", "login_url": "/passkey/login"})
 			return
 		}
 		next(w, r.WithContext(contextWithIdentity(r.Context(), id)))
@@ -97,13 +105,28 @@ func (s *Server) dashboardLorePath() string {
 
 // Dashboard data endpoints are independent of the optional built frontend.
 // A plain Go build continues to expose the existing backend and lore browser.
+// warnIfDashboardMissing reports at startup that this binary was built without
+// the dashboard frontend, so /dashboard/ will return 404.
+func (s *Server) warnIfDashboardMissing(frontend fs.FS) {
+	if frontend != nil {
+		return
+	}
+	s.logger.Warn("dashboard assets are not embedded in this binary; /dashboard/ will return 404",
+		"http_port", s.config.HTTPPort,
+		"fix", "use a release binary, Homebrew, or container, or build with `make distribution`")
+}
+
 func (s *Server) dashboardRoutes(frontend fs.FS) HTTPRouteRegistrar {
 	return func(mux *http.ServeMux) {
 		for route, handler := range map[string]http.HandlerFunc{
 			"session": s.dashboardSession, "tree": s.dashboardTree,
+			"files":   s.dashboardFiles,
 			"context": s.dashboardContext, "file": s.dashboardFile,
 			"raw": s.dashboardRaw, "history": s.dashboardHistory,
 			"access": s.dashboardAccess, "usage": s.dashboardUsage,
+			"analytics-status": s.dashboardAnalyticsStatus,
+			"setup":            s.dashboardSetup,
+			"sources":          s.dashboardSources,
 		} {
 			mux.Handle("GET /dashboard/api/"+route, s.dashboardAuth(handler))
 		}
@@ -118,15 +141,18 @@ func (s *Server) dashboardRoutes(frontend fs.FS) HTTPRouteRegistrar {
 			dashboardError(w, http.StatusNotFound, "not found")
 		})
 		if frontend != nil {
-			mux.Handle("GET /dashboard/{$}", dashboardShell(frontend))
+			mux.Handle("GET /dashboard/{$}", s.dashboardShell(frontend))
 			mux.Handle("GET /dashboard/assets/", http.StripPrefix("/dashboard/", http.FileServer(http.FS(frontend))))
 		}
 	}
 }
 
 func (s *Server) dashboardLoreHandler(frontend fs.FS) http.Handler {
-	shell := dashboardShell(frontend)
+	shell := s.dashboardShell(frontend)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if passkeys.ServePWAAsset(w, r, s.dashboardLorePath()) {
+			return
+		}
 		if r.URL.Query().Get("raw") == "1" {
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				w.Header().Set("Allow", "GET, HEAD")
@@ -144,7 +170,7 @@ func (s *Server) dashboardLoreHandler(frontend fs.FS) http.Handler {
 	})
 }
 
-func dashboardShell(frontend fs.FS) http.Handler {
+func (s *Server) dashboardShell(frontend fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
@@ -156,6 +182,7 @@ func dashboardShell(frontend fs.FS) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		index = bytes.Replace(index, []byte("</head>"), []byte(passkeys.PWAHead(s.dashboardLorePath())+"</head>"), 1)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -171,14 +198,32 @@ func dashboardJSON(w http.ResponseWriter, value any) {
 }
 
 func dashboardError(w http.ResponseWriter, status int, message string) {
+	dashboardErrorJSON(w, status, map[string]any{"error": message})
+}
+
+func dashboardErrorJSON(w http.ResponseWriter, status int, body map[string]any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	dashboardJSON(w, map[string]string{"error": message})
+	dashboardJSON(w, body)
 }
 
 func (s *Server) dashboardSession(w http.ResponseWriter, r *http.Request) {
 	id := s.identityFromContext(r.Context())
-	dashboardJSON(w, map[string]any{"identity": id.IdentityName, "lore_path": s.dashboardLorePath(), "access": s.hasCurrentCapability(id, CapabilityAccessView)})
+	dashboardJSON(w, map[string]any{"identity": id.IdentityName, "lore_path": s.dashboardLorePath(), "access": s.hasCurrentCapability(id, CapabilityAccessView), "sources": true})
+}
+
+// Browser sessions get exactly the same filtered, read-only source view as
+// bearer clients, without depending on the optional shell API being enabled.
+func (s *Server) dashboardSources(w http.ResponseWriter, r *http.Request) {
+	r = r.Clone(r.Context())
+	u := *r.URL
+	r.URL = &u
+	const prefix = "/dashboard/api/sources/"
+	r.URL.Path = prefix + r.URL.Query().Get("store")
+	if r.URL.Query().Get("history") == "true" {
+		r.URL.Path += "/snapshots"
+	}
+	s.docstoreHandler(prefix).ServeHTTP(w, r)
 }
 
 func (s *Server) dashboardPath(r *http.Request) (Identity, vfs.FileSystem, string) {
@@ -190,12 +235,31 @@ type dashboardNode struct {
 	Path       string                    `json:"path"`
 	Name       string                    `json:"name"`
 	Directory  bool                      `json:"directory"`
+	Icon       string                    `json:"icon,omitempty"`
 	Bytes      int64                     `json:"bytes"`
 	Lines      int64                     `json:"lines"`
 	Characters int64                     `json:"characters"`
 	Tokens     int64                     `json:"tokens"`
 	Children   []*dashboardNode          `json:"children,omitempty"`
 	Analytics  *analytics.SnapshotStatus `json:"analytics,omitempty"`
+}
+
+// authConfigVisible reports whether the session's filesystem exposes the live
+// lore.json at its synthetic /opt path, which the Setup view lists instead of
+// the knowledge tree.
+func authConfigVisible(scoped vfs.FileSystem) bool {
+	info, err := scoped.Stat(authConfigVFSPath)
+	return err == nil && !info.Dir
+}
+
+// dashboardKnowledgePath reports whether p belongs in the knowledge tree and
+// finder. Configuration (`.lore/` folders and the synthetic /opt config view)
+// is listed by the Setup view instead so the tree shows content only.
+func dashboardKnowledgePath(p string, authConfig bool) bool {
+	if hasReservedPath(p) {
+		return false
+	}
+	return !authConfig || !pathWithinRoot("/opt", p)
 }
 
 func (s *Server) dashboardTree(w http.ResponseWriter, r *http.Request) {
@@ -211,11 +275,74 @@ func (s *Server) dashboardTree(w http.ResponseWriter, r *http.Request) {
 		}
 		return entries[i].Name() < entries[j].Name()
 	})
+	authConfig := authConfigVisible(scoped)
 	nodes := make([]dashboardNode, 0, len(entries))
 	for _, entry := range entries {
-		nodes = append(nodes, dashboardNode{Path: path.Join(target, entry.Name()), Name: entry.Name(), Directory: entry.Dir, Bytes: entry.Size()})
+		entryPath := path.Join(target, entry.Name())
+		if !dashboardKnowledgePath(entryPath, authConfig) {
+			continue
+		}
+		node := dashboardNode{Path: entryPath, Name: entry.Name(), Directory: entry.Dir, Bytes: entry.Size()}
+		if entry.Dir {
+			// Read only this folder's config, through the caller's scoped FS.
+			// Missing, inaccessible, oversized or invalid metadata leaves the default icon.
+			if content, err := readFileBounded(scoped, path.Join(node.Path, ".lore/config.yaml"), dashboardMaxBytes); err == nil {
+				if config, err := rules.DecodeFile(content); err == nil {
+					node.Icon = rules.FolderIcon(config.Icon)
+				}
+			}
+		}
+		nodes = append(nodes, node)
 	}
 	dashboardJSON(w, map[string]any{"path": target, "entries": nodes})
+}
+
+// dashboardMaxFiles bounds the flat listing the fuzzy finder downloads. The
+// response says when it stopped early so the UI never presents a partial
+// workspace as complete.
+const dashboardMaxFiles = 10000
+
+var errDashboardFilesFull = errors.New("file listing limit reached")
+
+type dashboardFile struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
+// dashboardFiles lists every readable file below the requested scope as a flat
+// list for client-side fuzzy finding. The scope is the per-docset seam: a
+// future docset filter resolves to that docset's roots and walks each of them
+// the same way, so neither the response shape nor the client has to change.
+func (s *Server) dashboardFiles(w http.ResponseWriter, r *http.Request) {
+	_, scoped, target := s.dashboardPath(r)
+	info, err := scoped.Stat(target)
+	if err != nil || !info.Dir {
+		dashboardError(w, http.StatusNotFound, "folder unavailable")
+		return
+	}
+	authConfig := authConfigVisible(scoped)
+	files := make([]dashboardFile, 0)
+	walkErr := vfs.WalkDir(scoped, target, func(p string, info *vfs.FileInfo, err error) error {
+		if ctxErr := r.Context().Err(); ctxErr != nil {
+			return ctxErr
+		}
+		// An unreadable or vanished subtree is omitted; the rest of the
+		// workspace stays searchable.
+		if err != nil || info.Dir || !dashboardKnowledgePath(p, authConfig) {
+			return nil
+		}
+		if len(files) >= dashboardMaxFiles {
+			return errDashboardFilesFull
+		}
+		files = append(files, dashboardFile{Path: p, Name: path.Base(p)})
+		return nil
+	})
+	if walkErr != nil && !errors.Is(walkErr, errDashboardFilesFull) {
+		dashboardError(w, http.StatusNotFound, "folder unavailable")
+		return
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	dashboardJSON(w, map[string]any{"path": target, "entries": files, "truncated": errors.Is(walkErr, errDashboardFilesFull)})
 }
 
 var errDashboardSize = errors.New("context is too large; select a narrower folder")
@@ -258,7 +385,7 @@ func (s *Server) dashboardContextNodeFromInfo(ctx context.Context, scoped vfs.Fi
 		}
 		if s.analytics != nil && s.analytics.HasFactsIndex() {
 			facts, err := s.analytics.CurrentFacts(ctx, target, info, func() ([]byte, error) {
-				if target == authConfigVFSPath {
+				if target == authConfigVFSPath || target == serverConfigVFSPath {
 					// The authorized config view deliberately overrides a durable
 					// file at the same path, so its displayed bytes take precedence.
 					return readFileBounded(scoped, target, dashboardMaxBytes)
@@ -364,15 +491,11 @@ func (s *Server) dashboardContext(w http.ResponseWriter, r *http.Request) {
 		dashboardError(w, http.StatusRequestEntityTooLarge, errDashboardSize.Error())
 		return
 	}
-	// Polling observes active/failed work; it must not requeue the scope on
-	// every request or erase a failure by relabelling it as stale.
-	if s.analytics.ProcessingEnabled() && !status.Updating &&
-		(status.State == "cold" || status.State == "ready" && time.Since(status.ComputedAt) > time.Minute) {
+	// Polling observes active/failed work. Completed facts are maintained by
+	// committed-write updates; age alone must not start a workspace rescan.
+	if s.analytics.ProcessingEnabled() && !status.Updating && status.State == "cold" {
 		s.analytics.PromoteFacts(target)
 		status.Updating = true
-		if status.State != "cold" {
-			status.State = "stale"
-		}
 	}
 	node := &dashboardNode{Path: target, Name: path.Base(target), Directory: info.Dir, Analytics: &status}
 	byPath := map[string]*dashboardNode{target: node}
@@ -563,7 +686,9 @@ func (s *Server) dashboardHistory(w http.ResponseWriter, r *http.Request) {
 	entries := make([]passkeys.FileHistoryEntry, 0)
 	result := map[string]any{"available": s.history != nil, "entries": entries}
 	if s.history != nil {
-		page, err := s.history.Query(r.Context(), HistoryQuery{FileKey: target, Roots: historyRoots(s.sessionDocsets(id)), Limit: 100, Cursor: r.URL.Query().Get("cursor")})
+		query := s.historyQuery(id)
+		query.FileKey, query.Limit, query.Cursor = target, 100, r.URL.Query().Get("cursor")
+		page, err := s.history.Query(r.Context(), query)
 		if err != nil {
 			dashboardError(w, http.StatusServiceUnavailable, "timeline unavailable")
 			return
@@ -613,12 +738,8 @@ func (s *Server) dashboardUsage(w http.ResponseWriter, r *http.Request) {
 		dashboardJSON(w, summary)
 		return
 	}
-	viewKey := fmt.Sprintf("v1:%s:%s:%d:%d", s.analyticsPolicyKey(id), target, days, ratio)
-	summary, err := s.analytics.DashboardUsage(r.Context(), viewKey, func(ctx context.Context) (analytics.Summary, error) {
-		jobNow := time.Now().UTC()
-		jobParams := analytics.Params{Since: jobNow.Add(-time.Duration(days) * 24 * time.Hour), Until: jobNow, Extra: map[string]string{"path": target}}
-		return analytics.UsageSummary(ctx, s.DashboardEventSource(id, target), jobParams, ratio)
-	})
+	key := fmt.Sprintf("v2:%s:%s:%d", s.analyticsPolicyKey(id), target, ratio)
+	summary, err := s.analytics.DashboardUsage(r.Context(), key, time.Duration(days)*24*time.Hour, s.DashboardEventSource(id, target), ratio)
 	if err != nil {
 		dashboardError(w, http.StatusServiceUnavailable, "usage unavailable")
 		return
@@ -626,9 +747,33 @@ func (s *Server) dashboardUsage(w http.ResponseWriter, r *http.Request) {
 	dashboardJSON(w, summary)
 }
 
+// dashboardAnalyticsStatus reports instance processing progress without event
+// contents, counts by scope, or paths, so any dashboard reader may see it.
+func (s *Server) dashboardAnalyticsStatus(w http.ResponseWriter, r *http.Request) {
+	if s.analytics == nil {
+		dashboardError(w, http.StatusServiceUnavailable, "analytics is disabled")
+		return
+	}
+	dashboardJSON(w, struct {
+		Activity analytics.ActivityStatus `json:"activity"`
+	}{Activity: s.analytics.ActivityStatus(r.Context())})
+}
+
+// analyticsPolicyKey identifies the caller's effective policy and the docset
+// configuration, so cached analytics are never shared across policies. It
+// hashes values rather than their Go representation: %#v prints nested
+// pointers as addresses, which changed the key on every restart.
 func (s *Server) analyticsPolicyKey(id Identity) string {
-	value := fmt.Sprintf("%#v|%#v", id.policySnapshot, s.currentAuth().Docsets)
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+	value, err := json.Marshal(struct {
+		Policy  *AuthorizationPolicy
+		Docsets any
+	}{id.policySnapshot, s.currentAuth().Docsets})
+	if err != nil {
+		// Unreachable for configuration decoded from JSON or YAML; stay
+		// unique per policy rather than risk sharing views.
+		value = fmt.Appendf(nil, "%#v|%#v", id.policySnapshot, s.currentAuth().Docsets)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(value))
 }
 
 type dashboardRole struct {
@@ -685,19 +830,8 @@ func (s *Server) dashboardAccess(w http.ResponseWriter, r *http.Request) {
 		if len(item.Roots) == 0 {
 			continue
 		}
-		denied := map[string]bool{}
-		for _, role := range ds.Access.Deny {
-			denied[role] = true
-		}
-		for role, grant := range ds.Access.Allow {
-			item.Roles = append(item.Roles, dashboardRole{Role: role, Grant: grant, Denied: denied[role]})
-			delete(denied, role)
-		}
-		for role := range denied {
-			item.Roles = append(item.Roles, dashboardRole{Role: role, Denied: true})
-		}
+		item.Roles = dashboardRoles(ds.Access.Allow, ds.Access.Deny)
 		sort.Strings(item.Roots)
-		sort.Slice(item.Roles, func(i, j int) bool { return item.Roles[i].Role < item.Roles[j].Role })
 		docsets = append(docsets, item)
 	}
 	sort.Slice(docsets, func(i, j int) bool { return docsets[i].Name < docsets[j].Name })

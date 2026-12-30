@@ -2,8 +2,11 @@ package analytics
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +21,36 @@ import (
 )
 
 type consumerFunc func(context.Context, Event)
+
+type sourceFunc func(context.Context, EventFilter, func(Event) error) error
+
+func (f sourceFunc) Scan(ctx context.Context, filter EventFilter, fn func(Event) error) error {
+	return f(ctx, filter, fn)
+}
+
+func testUsageSummary(ctx context.Context, db *sql.DB, key string, since, until time.Time, source EventSource, charsPerToken int, deadline time.Time) (Summary, bool, error) {
+	partial, done, err := usageDayPartials(db, key, source, charsPerToken).summarize(ctx, since, until, deadline)
+	if err != nil || !done {
+		return Summary{}, done, err
+	}
+	return partial.(*usagePartial).summary(), true, nil
+}
+
+// materializedView requests the non-incremental test aggregation "view".
+func materializedView(t *testing.T, service *Service, window time.Duration) Materialized {
+	t.Helper()
+	if service.registry.Status("view") != StatusOK {
+		if err := service.RegisterAggregations([]Aggregation{{Name: "view", Compute: func(context.Context, EventSource, ContentFacts, Params) (Table, error) { return Table{}, nil }}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	view, err := service.DashboardMaterialized(context.Background(), "view", "view", Params{Since: now.Add(-window), Until: now}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view
+}
 
 func (f consumerFunc) Consume(ctx context.Context, event Event) { f(ctx, event) }
 
@@ -108,11 +141,11 @@ func TestDashboardUsageAlwaysSerializesActivityAsArray(t *testing.T) {
 				if state == "ready" {
 					value, lastError = `{"activity":null,"reads":7}`, ""
 				}
-				if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,value,computed_at,error) VALUES('test',?,?,?)`, value, time.Now().UnixNano(), lastError); err != nil {
+				if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,value,computed_at,error) VALUES('test:2592000',?,?,?)`, value, time.Now().UnixNano(), lastError); err != nil {
 					t.Fatal(err)
 				}
 			}
-			result, err := service.DashboardUsage(context.Background(), "test", nil)
+			result, err := service.DashboardUsage(context.Background(), "test", 30*24*time.Hour, nil, 4)
 			if err != nil || result.Analytics.State != state || result.Analytics.Complete != (state == "ready") {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -121,6 +154,83 @@ func TestDashboardUsageAlwaysSerializesActivityAsArray(t *testing.T) {
 				t.Fatalf("activity must be an array: %s err=%v", body, err)
 			}
 		})
+	}
+}
+
+func TestFailedDashboardViewsBackOffInsteadOfRebuildingEveryPoll(t *testing.T) {
+	service, err := New(config.AnalyticsConfig{Dir: t.TempDir()}, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	service.eventIndex.caughtUp.Store(true)
+	store := service.store.(*SQLiteAggregationStore)
+	for _, key := range []string{"usage:604800", "aggregation:view:604800:0"} {
+		if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,computed_at,error) VALUES(?,?,'build failed')`, key, time.Now().UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage, err := service.DashboardUsage(context.Background(), "usage", 7*24*time.Hour, nil, 4)
+	if err != nil || usage.Analytics.State != "failed" || usage.Analytics.Updating {
+		t.Fatalf("usage retried immediately: %+v err=%v", usage.Analytics, err)
+	}
+	if view := materializedView(t, service, 7*24*time.Hour); view.Analytics.State != "failed" || view.Analytics.Updating {
+		t.Fatalf("aggregation retried immediately: %+v", view.Analytics)
+	}
+	if service.processor.active("usage:usage:604800") || service.processor.active("aggregation:view:604800:0") {
+		t.Fatal("failed view was queued during backoff")
+	}
+	old := time.Now().Add(-2 * dashboardRetryInterval).UnixNano()
+	if _, err := store.db.Exec(`UPDATE dashboard_views SET computed_at=?`, old); err != nil {
+		t.Fatal(err)
+	}
+	if usage, _ := service.DashboardUsage(context.Background(), "usage", 7*24*time.Hour, nil, 4); !usage.Analytics.Updating {
+		t.Fatalf("failed usage was not retried after backoff: %+v", usage.Analytics)
+	}
+}
+
+func TestConsecutiveDashboardFailuresRestartBackoff(t *testing.T) {
+	service, err := New(config.AnalyticsConfig{Dir: t.TempDir()}, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	service.eventIndex.caughtUp.Store(true)
+	store := service.store.(*SQLiteAggregationStore)
+	old := time.Now().Add(-2 * dashboardRetryInterval).UnixNano()
+	if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,computed_at,error) VALUES('usage:604800',?,'first failure')`, old); err != nil {
+		t.Fatal(err)
+	}
+	fail := sourceFunc(func(context.Context, EventFilter, func(Event) error) error { return errors.New("second failure") })
+	first, err := service.DashboardUsage(context.Background(), "usage", 7*24*time.Hour, fail, 4)
+	if err != nil || !first.Analytics.Updating {
+		t.Fatalf("expired backoff did not retry: %+v err=%v", first.Analytics, err)
+	}
+	item, ok := service.processor.pop()
+	if !ok {
+		t.Fatal("retry was not queued")
+	}
+	item.run(context.Background())
+	service.processor.finish(item.key)
+	second, err := service.DashboardUsage(context.Background(), "usage", 7*24*time.Hour, fail, 4)
+	if err != nil || second.Analytics.Updating || second.Analytics.Error != "second failure" {
+		t.Fatalf("second failure did not restart backoff: %+v err=%v", second.Analytics, err)
+	}
+	if wait := time.Until(second.Analytics.RetryAt); wait < dashboardRetryInterval-5*time.Second || wait > dashboardRetryInterval {
+		t.Fatalf("retry_at=%v is not one interval after the latest failure", second.Analytics.RetryAt)
+	}
+
+	// A failure while a saved result exists must not move its computed time.
+	computed := time.Now().Add(-time.Hour).UnixNano()
+	if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,value,computed_at,error) VALUES('saved','{}',?,'')`, computed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(failedViewSQL, "saved", time.Now().UnixNano(), "refresh failed"); err != nil {
+		t.Fatal(err)
+	}
+	var got int64
+	if err := store.db.QueryRow(`SELECT computed_at FROM dashboard_views WHERE key='saved'`).Scan(&got); err != nil || got != computed {
+		t.Fatalf("saved result computed_at=%d want %d err=%v", got, computed, err)
 	}
 }
 
@@ -140,35 +250,44 @@ func TestDashboardUsageDeduplicatesAndPublishesOnlyCompleteResult(t *testing.T) 
 	}
 
 	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	compute := func(context.Context) (Summary, error) {
-		calls.Add(1)
-		close(started)
-		<-release
-		return Summary{Reads: 7, Activity: []SummaryActivity{}, ComputedAt: time.Now().UTC()}, nil
+	var once sync.Once
+	var runs atomic.Int32
+	reads := summarySource{}
+	for i := range 7 {
+		reads = append(reads, Event{ID: fmt.Sprint(i), Time: time.Now().Add(-time.Hour), Type: "doc.read"})
 	}
-	first, err := service.DashboardUsage(context.Background(), "same", compute)
+	source := sourceFunc(func(ctx context.Context, filter EventFilter, fn func(Event) error) error {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+		if time.Since(filter.To) < time.Minute {
+			runs.Add(1) // each run ends with one scan of the unsettled tail
+		}
+		return reads.Scan(ctx, filter, fn)
+	})
+	first, err := service.DashboardUsage(context.Background(), "same", 30*24*time.Hour, source, 4)
 	if err != nil || first.Analytics.State != "cold" || !first.Analytics.Updating || first.Reads != 0 {
 		t.Fatalf("cold result = %#v, err=%v", first, err)
 	}
 	<-started
 	for range 8 {
-		result, err := service.DashboardUsage(context.Background(), "same", compute)
+		result, err := service.DashboardUsage(context.Background(), "same", 30*24*time.Hour, source, 4)
 		if err != nil || result.Reads != 0 || !result.Analytics.Updating {
 			t.Fatalf("in-flight result = %#v, err=%v", result, err)
 		}
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("duplicate compute calls = %d", calls.Load())
-	}
 	close(release)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		result, err := service.DashboardUsage(context.Background(), "same", compute)
+		result, err := service.DashboardUsage(context.Background(), "same", 30*24*time.Hour, source, 4)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if result.Reads == 7 && result.Analytics.Complete {
+			if runs.Load() != 1 {
+				t.Fatalf("duplicate usage runs = %d", runs.Load())
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -300,8 +419,11 @@ func TestDisabledProcessingKeepsEventLogAndReenableCatchesUpIdempotently(t *test
 func TestEventIndexProgressAndImmediateBatchFollowup(t *testing.T) {
 	service := newIndexedTestService(t, testFS{})
 	ctx, cancel := context.WithCancel(context.Background())
+	today := time.Now().UTC().Truncate(24 * time.Hour)
 	for i, id := range []string{"first", "second", "third"} {
-		if err := service.log.Append(ctx, Event{ID: id, Time: time.Date(2026, 9, 1+i, 0, 0, 0, 0, time.UTC), Type: "doc.read"}); err != nil {
+		// One daily segment each: 100 days ago, 20 days ago, and today.
+		at := today.Add(-[]time.Duration{100, 20, 0}[i] * 24 * time.Hour)
+		if err := service.log.Append(ctx, Event{ID: id, Time: at, Type: "doc.read"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -313,10 +435,10 @@ func TestEventIndexProgressAndImmediateBatchFollowup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("initial catch-up was not scheduled")
 	}
-	compute := func(context.Context) (Summary, error) {
+	compute := sourceFunc(func(context.Context, EventFilter, func(Event) error) error {
 		t.Fatal("usage must wait for catch-up")
-		return Summary{}, nil
-	}
+		return nil
+	})
 	for i := int64(1); i <= 3; i++ {
 		item, ok := service.processor.pop()
 		if !ok || item.key != "event-index" {
@@ -328,12 +450,69 @@ func TestEventIndexProgressAndImmediateBatchFollowup(t *testing.T) {
 			t.Fatalf("batch %d: processed=%d caughtUp=%v", i, index.processed.Load(), index.caughtUp.Load())
 		}
 		if i < 3 {
-			result, err := service.DashboardUsage(ctx, "progress", compute)
+			// History is indexed newest first, so this range includes older
+			// unprocessed history until the final batch.
+			result, err := service.DashboardUsage(ctx, "progress", 365*24*time.Hour, compute, 4)
 			progress := result.Analytics.Progress
 			if err != nil || !result.Analytics.Updating || result.Analytics.Complete || progress == nil || progress.Phase != "history" || progress.Processed != i || progress.Unit != "events" {
 				t.Fatalf("catch-up result=%+v progress=%+v err=%v", result.Analytics, progress, err)
 			}
+			// Processed history starts after the newest unprocessed day.
+			wantSince := today.Add(-[]time.Duration{0, 19, 99}[i] * 24 * time.Hour)
+			if !progress.Since.Equal(wantSince) {
+				t.Fatalf("batch %d processed since %v, want %v", i, progress.Since, wantSince)
+			}
 		}
+		if i == 1 {
+			if !index.covers(7*24*time.Hour) || index.covers(30*24*time.Hour) {
+				t.Fatalf("newest batch coverage: 7d=%v 30d=%v", index.covers(7*24*time.Hour), index.covers(30*24*time.Hour))
+			}
+		}
+		if i == 2 && (!index.covers(90*24*time.Hour) || index.covers(100*24*time.Hour)) {
+			t.Fatalf("second batch coverage: 90d=%v 100d=%v", index.covers(90*24*time.Hour), index.covers(100*24*time.Hour))
+		}
+	}
+}
+
+func TestDashboardUsageServesRecentRangeBeforeOlderHistory(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	ctx := context.Background()
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	for _, days := range []int{200, 1} {
+		if err := service.log.Append(ctx, Event{ID: fmt.Sprint(days), Time: today.Add(-time.Duration(days) * 24 * time.Hour), Type: "doc.read"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index := service.eventIndex
+	index.log, index.cursor, index.checkpoint = service.log, logCursor{}, filepath.Join(t.TempDir(), "cursor")
+	if more, err := index.catchUpBatch(ctx); err != nil || !more {
+		t.Fatalf("first batch more=%v err=%v", more, err)
+	}
+	computed := false
+	result, err := service.DashboardUsage(ctx, "recent", 7*24*time.Hour, sourceFunc(func(context.Context, EventFilter, func(Event) error) error {
+		computed = true
+		return nil
+	}), 4)
+	if err != nil || result.Analytics.Coverage == "durable event index is catching up" {
+		t.Fatalf("recent range waited for old history: %+v err=%v", result.Analytics, err)
+	}
+	old, err := service.DashboardUsage(ctx, "old", 365*24*time.Hour, sourceFunc(func(context.Context, EventFilter, func(Event) error) error {
+		t.Fatal("old range computed before its history was indexed")
+		return nil
+	}), 4)
+	if err != nil || old.Analytics.Coverage != "durable event index is catching up" {
+		t.Fatalf("old range=%+v err=%v", old.Analytics, err)
+	}
+	item, ok := service.processor.pop()
+	if !ok || item.key != "usage:recent:604800" {
+		t.Fatalf("recent range was not queued: %+v", item)
+	}
+	item.run(ctx)
+	if !computed {
+		t.Fatal("recent range was not computed")
+	}
+	if index.processed.Load() != 1 {
+		t.Fatalf("recent range consumed older history: processed=%d", index.processed.Load())
 	}
 }
 
@@ -411,5 +590,339 @@ func TestWorkProcessorRetainsFollowupQueuedAsRunFinishes(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("follow-up work was stranded")
 		}
+	}
+}
+
+func TestWorkProcessorRunsInArrivalOrderAndDoesNotStarveBackgroundWork(t *testing.T) {
+	p := newWorkProcessor()
+	var ran []string
+	record := func(key string) func(context.Context) {
+		return func(context.Context) { ran = append(ran, key) }
+	}
+	p.enqueue("background-a", false, record("background-a"))
+	p.enqueue("background-b", false, record("background-b"))
+	for _, key := range []string{"view-1", "view-2", "view-3", "view-4", "view-5"} {
+		p.enqueue(key, true, record(key))
+	}
+	// A pending background item promoted by a request moves to the priority
+	// queue rather than keeping its background position.
+	p.enqueue("background-b", true, record("ignored"))
+	for {
+		item, ok := p.pop()
+		if !ok {
+			break
+		}
+		item.run(context.Background())
+		p.finish(item.key)
+	}
+	want := []string{"view-1", "view-2", "background-a", "view-3", "view-4", "view-5", "background-b"}
+	if strings.Join(ran, ",") != strings.Join(want, ",") {
+		t.Fatalf("ran %v, want %v", ran, want)
+	}
+}
+
+// indexEvents appends events to the service log and indexes all of them.
+func indexEvents(t *testing.T, service *Service, events ...Event) {
+	t.Helper()
+	ctx := context.Background()
+	for _, event := range events {
+		if err := service.log.Append(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index := service.eventIndex
+	if index.log == nil {
+		index.log, index.cursor, index.checkpoint = service.log, logCursor{}, filepath.Join(t.TempDir(), "cursor")
+	}
+	if err := index.catchUp(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.refreshTails(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUsageSummaryReusesSettledDaysAndRebuildsDaysWithLateEvents(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	store := service.store.(*SQLiteAggregationStore)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	var events []Event
+	for day := 0; day < 10; day++ {
+		at := today.Add(-time.Duration(day)*24*time.Hour + time.Hour)
+		events = append(events,
+			Event{ID: fmt.Sprintf("read-%d", day), Time: at, Type: "doc.read", Fields: map[string]any{"characters": 8, "actor_kind": "human"}},
+			Event{ID: fmt.Sprintf("command-%d", day), Time: at, Type: "command.exec", Fields: map[string]any{"actor_kind": "agent"}},
+		)
+	}
+	// One commit recorded as scalars late on one day and as a write just after
+	// midnight still counts once, as a write, across the two cached days.
+	midnight := today.Add(-3 * 24 * time.Hour)
+	events = append(events,
+		Event{ID: "scalars", Time: midnight.Add(-time.Second), Type: "doc.scalars", Fields: map[string]any{"commit_id": "c", "path": "/a.md", "writer": "agent"}},
+		Event{ID: "write", Time: midnight.Add(time.Second), Type: "doc.write", Fields: map[string]any{"commit_id": "c", "path": "/a.md", "writer": "human"}},
+	)
+	indexEvents(t, service, events...)
+
+	var scans []EventFilter
+	source := sourceFunc(func(ctx context.Context, filter EventFilter, fn func(Event) error) error {
+		scans = append(scans, filter)
+		return service.eventIndex.Scan(ctx, filter, fn)
+	})
+	since := now.Add(-7 * 24 * time.Hour)
+	want, err := UsageSummary(ctx, service.eventIndex, Params{Since: since, Until: now}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := func(got Summary) bool {
+		got.ComputedAt, want.ComputedAt = time.Time{}, time.Time{}
+		a, _ := json.Marshal(got)
+		b, _ := json.Marshal(want)
+		return string(a) == string(b)
+	}
+	got, done, err := testUsageSummary(ctx, store.db, "scope", since, now, source, 4, time.Now().Add(time.Minute))
+	if err != nil || !done || !same(got) || got.Writes != 1 || got.HumanWrites != 1 {
+		t.Fatalf("incremental=%+v done=%v err=%v want %+v", got, done, err, want)
+	}
+	first, last := settledDays(since, now)
+	if len(scans) != int(last-first)+2 {
+		t.Fatalf("cold build scanned %d ranges, want %d days plus both edges", len(scans), last-first)
+	}
+
+	scans = nil
+	if got, done, err = testUsageSummary(ctx, store.db, "scope", since, now, source, 4, time.Now().Add(time.Minute)); err != nil || !done || !same(got) {
+		t.Fatalf("refresh=%+v done=%v err=%v", got, done, err)
+	}
+	if len(scans) != 2 {
+		t.Fatalf("refresh scanned %d ranges, want only the two unsettled edges", len(scans))
+	}
+
+	// A late event for a settled day invalidates that day only.
+	late := today.Add(-4*24*time.Hour + 2*time.Hour)
+	indexEvents(t, service, Event{ID: "late", Time: late, Type: "doc.read", Fields: map[string]any{"actor_kind": "human"}})
+	if want, err = UsageSummary(ctx, service.eventIndex, Params{Since: since, Until: now}, 4); err != nil {
+		t.Fatal(err)
+	}
+	scans = nil
+	if got, done, err = testUsageSummary(ctx, store.db, "scope", since, now, source, 4, time.Now().Add(time.Minute)); err != nil || !done || !same(got) {
+		t.Fatalf("after late event=%+v done=%v err=%v want %+v", got, done, err, want)
+	}
+	if len(scans) != 3 || !scans[0].From.Equal(late.Truncate(24*time.Hour)) {
+		t.Fatalf("late event rebuilt %v, want its day plus both edges", scans)
+	}
+}
+
+func TestUsageSummaryBuildsMissingDaysAcrossBoundedTurns(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	store := service.store.(*SQLiteAggregationStore)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	var dayScans int
+	source := sourceFunc(func(ctx context.Context, filter EventFilter, fn func(Event) error) error {
+		dayScans++
+		return nil
+	})
+	since := now.Add(-30 * 24 * time.Hour)
+	// An expired deadline still builds one day per turn.
+	for turn := 1; ; turn++ {
+		dayScans = 0
+		_, done, err := testUsageSummary(ctx, store.db, "scope", since, now, source, 4, time.Now().Add(-time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			first, last := settledDays(since, now)
+			if turn != int(last-first) {
+				t.Fatalf("finished after %d turns, want one per day", turn)
+			}
+			break
+		}
+		if dayScans != 1 {
+			t.Fatalf("turn %d scanned %d days", turn, dayScans)
+		}
+	}
+}
+
+func TestPublishedDashboardViewsRefreshInBackgroundWithoutUpdating(t *testing.T) {
+	service, err := New(config.AnalyticsConfig{Dir: t.TempDir()}, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	service.eventIndex.caughtUp.Store(true)
+	store := service.store.(*SQLiteAggregationStore)
+	window := 30 * 24 * time.Hour
+	old := time.Now().Add(-time.Hour).UnixNano()
+	for _, key := range []string{"usage:2592000", "aggregation:view:2592000:0"} {
+		if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,value,computed_at,error) VALUES(?,'{}',?,'')`, key, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage, err := service.DashboardUsage(context.Background(), "usage", window, summarySource{}, 4)
+	if err != nil || usage.Analytics.State != "ready" || usage.Analytics.Updating || !usage.Analytics.Complete {
+		t.Fatalf("published usage=%+v err=%v", usage.Analytics, err)
+	}
+	if view := materializedView(t, service, window); view.Analytics.State != "ready" || view.Analytics.Updating || !view.Analytics.Complete {
+		t.Fatalf("published view=%+v", view.Analytics)
+	}
+	// Refreshes are background work: a cold view requested later runs first.
+	service.DashboardUsage(context.Background(), "cold", window, summarySource{}, 4)
+	for _, want := range []string{"usage:cold:2592000", "usage:usage:2592000", "aggregation:view:2592000:0"} {
+		item, ok := service.processor.pop()
+		if !ok || item.key != want {
+			t.Fatalf("popped %q, want %q", item.key, want)
+		}
+		service.processor.finish(item.key)
+	}
+
+	// A recent result of a long window is not rebuilt on every request.
+	if _, err := store.db.Exec(`UPDATE dashboard_views SET computed_at=? WHERE key='aggregation:view:2592000:0'`, time.Now().Add(-5*time.Minute).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	materializedView(t, service, window)
+	if service.processor.active("aggregation:view:2592000:0") {
+		t.Fatal("30-day aggregation refreshed within its refresh interval")
+	}
+}
+
+func TestPublishedDashboardViewsStayReadyDuringHistoryCatchUp(t *testing.T) {
+	service, err := New(config.AnalyticsConfig{Dir: t.TempDir()}, Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close(context.Background())
+	store := service.store.(*SQLiteAggregationStore)
+	window := 30 * 24 * time.Hour
+	for _, key := range []string{"usage:2592000", "aggregation:view:2592000:0"} {
+		if _, err := store.db.Exec(`INSERT INTO dashboard_views(key,value,computed_at,error) VALUES(?,'{}',?,'')`, key, time.Now().Add(-time.Hour).UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if service.eventIndex.covers(window) {
+		t.Fatal("history unexpectedly covered")
+	}
+	usage, err := service.DashboardUsage(context.Background(), "usage", window, nil, 4)
+	if err != nil || usage.Analytics.State != "ready" || usage.Analytics.Updating || usage.Analytics.Progress != nil {
+		t.Fatalf("published usage during catch-up=%+v err=%v", usage.Analytics, err)
+	}
+	if view := materializedView(t, service, window); view.Analytics.State != "ready" || view.Analytics.Updating || view.Analytics.Progress != nil {
+		t.Fatalf("published view during catch-up=%+v", view.Analytics)
+	}
+	cold, err := service.DashboardUsage(context.Background(), "cold", window, nil, 4)
+	if err != nil || cold.Analytics.State != "cold" || !cold.Analytics.Updating || cold.Analytics.Progress == nil {
+		t.Fatalf("cold usage during catch-up=%+v err=%v", cold.Analytics, err)
+	}
+}
+
+func TestUsageSummaryMatchesFullScanWhenTokenTotalOverflowsAcrossDays(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	store := service.store.(*SQLiteAggregationStore)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	characters := math.Exp2(62)
+	indexEvents(t, service,
+		Event{ID: "one", Time: today.Add(-3*24*time.Hour + time.Hour), Type: "doc.read", Fields: map[string]any{"characters": characters}},
+		Event{ID: "two", Time: today.Add(-2*24*time.Hour + time.Hour), Type: "doc.read", Fields: map[string]any{"characters": characters}},
+	)
+	since := now.Add(-7 * 24 * time.Hour)
+	want, err := UsageSummary(ctx, service.eventIndex, Params{Since: since, Until: now}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // cold build, then from cached days
+		got, done, err := testUsageSummary(ctx, store.db, "scope", since, now, service.eventIndex, 1, time.Now().Add(time.Minute))
+		if err != nil || !done || got.EstimatedTokens != want.EstimatedTokens || got.EstimatedReads != 1 || got.UnestimatedReads != 1 {
+			t.Fatalf("overflow summary=%+v done=%v err=%v want %+v", got, done, err, want)
+		}
+	}
+}
+
+func TestIncrementalAggregationViewReusesSettledDays(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	ctx := context.Background()
+	now := time.Now().UTC()
+	today := now.Truncate(24 * time.Hour)
+	var events []Event
+	for day := range 10 {
+		events = append(events, Event{ID: fmt.Sprint(day), Time: today.Add(-time.Duration(day)*24*time.Hour + time.Hour), Type: "command.exec", Principal: "ann", Fields: map[string]any{"command": "cat"}})
+	}
+	indexEvents(t, service, events...)
+	service.eventIndex.caughtUp.Store(true)
+	scans := 0
+	source := sourceFunc(func(ctx context.Context, filter EventFilter, fn func(Event) error) error {
+		scans++
+		return service.eventIndex.Scan(ctx, filter, fn)
+	})
+	params := Params{Since: now.Add(-7 * 24 * time.Hour), Until: now}
+	build := func() Materialized {
+		t.Helper()
+		view, err := service.DashboardMaterialized(ctx, "scope", "top-commands", params, source, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			item, ok := service.processor.pop()
+			if !ok {
+				break
+			}
+			item.run(ctx)
+			service.processor.finish(item.key)
+		}
+		return view
+	}
+	if cold := build(); cold.Analytics.State != "cold" || !cold.Analytics.Updating {
+		t.Fatalf("cold view=%+v", cold.Analytics)
+	}
+	first, last := settledDays(params.Since, now)
+	if scans != int(last-first)+2 {
+		t.Fatalf("cold build scanned %d ranges, want %d days plus both edges", scans, last-first)
+	}
+	view := build()
+	want := 0
+	for _, event := range events {
+		// Fixture events can be in the future during the first UTC hour.
+		if !event.Time.Before(view.Window.Since) && !event.Time.After(view.Window.Until) {
+			want++
+		}
+	}
+	if view.Analytics.State != "ready" || len(view.Table.Rows) != 1 || view.Table.Rows[0][1] != float64(want) {
+		t.Fatalf("published view=%+v rows=%v", view.Analytics, view.Table.Rows)
+	}
+	// Another window of the same scope reuses the cached days.
+	scans = 0
+	params.Since = now.Add(-3 * 24 * time.Hour)
+	build()
+	if scans != 2 {
+		t.Fatalf("3-day build scanned %d ranges, want only the two unsettled edges", scans)
+	}
+}
+
+func TestAggregationWindowsBeyondDayRetentionRebuildInFull(t *testing.T) {
+	service := newIndexedTestService(t, testFS{})
+	ctx := context.Background()
+	indexEvents(t, service, Event{ID: "one", Time: time.Now().UTC().Add(-time.Hour), Type: "command.exec", Fields: map[string]any{"command": "cat"}})
+	service.eventIndex.caughtUp.Store(true)
+	now := time.Now()
+	params := Params{Since: now.Add(-400 * 24 * time.Hour), Until: now}
+	if _, err := service.DashboardMaterialized(ctx, "scope", "top-commands", params, service.eventIndex, nil); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		item, ok := service.processor.pop()
+		if !ok {
+			break
+		}
+		item.run(ctx)
+		service.processor.finish(item.key)
+	}
+	view, err := service.DashboardMaterialized(ctx, "scope", "top-commands", params, service.eventIndex, nil)
+	if err != nil || view.Analytics.State != "ready" || len(view.Table.Rows) != 1 {
+		t.Fatalf("400-day view=%+v rows=%v err=%v", view.Analytics, view.Table.Rows, err)
+	}
+	var days int
+	if err := service.store.(*SQLiteAggregationStore).db.QueryRow(`SELECT COUNT(*) FROM dashboard_days`).Scan(&days); err != nil || days != 0 {
+		t.Fatalf("400-day window cached %d days err=%v", days, err)
 	}
 }

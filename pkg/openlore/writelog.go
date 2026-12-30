@@ -58,7 +58,7 @@ type writeLog struct {
 	commitState  func(context.Context, CommitInfo) error
 	preApply     func(*Identity, Attribution, vfs.ChangeSet) error
 	history      HistoryRecorder
-	commitPath   string
+	journal      CommitJournal
 	blobs        BlobStore
 	blobsEnabled bool
 	closed       bool
@@ -105,6 +105,7 @@ func (l *writeLog) run() {
 			e.reply <- applyResult{err: e.task()}
 			continue
 		}
+		historyRetentionMu.RLock()
 		var committed vfs.CommitResult
 		commitID := analytics.NewID()
 		var leaves []LeafRecord
@@ -118,13 +119,14 @@ func (l *writeLog) run() {
 		}
 		l.mu.RLock()
 		pre := l.preApply
+		journal, blobs, blobsEnabled := l.journal, l.blobs, l.blobsEnabled
 		l.mu.RUnlock()
 		if err == nil && pre != nil {
 			err = pre(e.identity, e.attribution, e.cs)
 		}
 		if err == nil {
 			var captureErr error
-			leaves, captureErr = capturePreImages(context.Background(), l.substrate, l.blobs, e.cs, l.blobsEnabled)
+			leaves, captureErr = capturePreImages(context.Background(), l.substrate, blobs, e.cs, blobsEnabled)
 			if captureErr != nil {
 				l.logger.Warn("history pre-image capture incomplete", "err", captureErr)
 			}
@@ -143,9 +145,9 @@ func (l *writeLog) run() {
 			}
 		}
 		if committed.HasCommitted() {
-			if l.commitPath != "" {
+			if journal != nil {
 				recordedAt := time.Now().UTC()
-				if recordErr := appendCommitRecord(l.commitPath, CommitRecord{ID: commitID, Time: recordedAt, Attribution: attribution, ChangeSet: committed.Committed, Hash: committed.Hash, Leaves: leaves}); recordErr != nil {
+				if recordErr := journal.Append(context.Background(), CommitRecord{ID: commitID, Time: recordedAt, Attribution: attribution, ChangeSet: committed.Committed, Hash: committed.Hash, Leaves: leaves}); recordErr != nil {
 					l.logger.Error("commit journal recording failed after durable write", "err", recordErr)
 				}
 			}
@@ -159,6 +161,7 @@ func (l *writeLog) run() {
 				}
 			}
 		}
+		historyRetentionMu.RUnlock()
 		e.reply <- applyResult{hash: committed.Hash, err: err}
 		if !committed.HasCommitted() {
 			continue
@@ -194,9 +197,9 @@ func (l *writeLog) SetHistoryRecorder(history HistoryRecorder) {
 	l.mu.Unlock()
 }
 
-func (l *writeLog) SetCommitJournal(path string, blobs BlobStore, enabled bool) {
+func (l *writeLog) SetCommitJournal(journal CommitJournal, blobs BlobStore, enabled bool) {
 	l.mu.Lock()
-	l.commitPath, l.blobs, l.blobsEnabled = path, blobs, enabled
+	l.journal, l.blobs, l.blobsEnabled = journal, blobs, enabled
 	l.mu.Unlock()
 }
 
@@ -293,7 +296,7 @@ func historyRecordsWithCommitID(commitID string, at time.Time, attribution Attri
 			Action: string(leaf.Action), ContentHash: hash,
 		})
 	}
-	return records
+	return moveHistoryRecords(records, committed.Committed)
 }
 
 func indexedHistoryRecords(commitID string, at time.Time, attribution Attribution, committed vfs.CommitResult, leaves []LeafRecord) []HistoryRecord {
@@ -307,7 +310,62 @@ func indexedHistoryRecords(commitID string, at time.Time, attribution Attributio
 			Action: string(leaf.Action), ContentHash: leaf.AfterHash,
 		})
 	}
-	return records
+	return moveHistoryRecords(records, committed.Committed)
+}
+
+// Keep the durable mutation journal's write/remove leaves, but present an
+// explicitly paired move as one provenance event instead of two unrelated edits.
+func moveHistoryRecords(records []HistoryRecord, cs vfs.ChangeSet) []HistoryRecord {
+	if len(cs.Moves) == 0 {
+		return records
+	}
+	leaves := cs.Leaves()
+	// Pre-image capture expands tree removals, so record indices need not
+	// equal leaf indices. Match occurrences, not just paths: a moved index may
+	// have a second, generated write to its destination in the same batch.
+	recordIndex := func(leafIndex int) int {
+		leaf := leaves[leafIndex]
+		ordinal := 0
+		for _, prior := range leaves[:leafIndex] {
+			if prior.Target == leaf.Target && prior.Action == leaf.Action {
+				ordinal++
+			}
+		}
+		for i, record := range records {
+			if record.FileKey == vfs.CleanPath(leaf.Target) && record.Action == string(leaf.Action) {
+				if ordinal == 0 {
+					return i
+				}
+				ordinal--
+			}
+		}
+		return -1 // Pre-image capture can fail partway through a batch.
+	}
+	sources := make(map[int]bool, len(cs.Moves))
+	moved := make(map[int]HistoryRecord, len(cs.Moves))
+	for _, move := range cs.Moves {
+		if to := recordIndex(move.To); to >= 0 {
+			record := records[to]
+			record.Action = "move"
+			record.From = vfs.CleanPath(leaves[move.From].Target)
+			hash := sha256.Sum256(leaves[move.To].Write.Bytes)
+			record.ContentHash = hex.EncodeToString(hash[:])
+			moved[to] = record
+		}
+		if from := recordIndex(move.From); from >= 0 {
+			sources[from] = true
+		}
+	}
+	result := make([]HistoryRecord, 0, len(records)-len(sources))
+	for i, record := range records {
+		if replacement, ok := moved[i]; ok {
+			record = replacement
+		}
+		if !sources[i] {
+			result = append(result, record)
+		}
+	}
+	return result
 }
 
 // Close stops accepting new submits, lets the applier drain all queued entries

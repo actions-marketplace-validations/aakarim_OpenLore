@@ -2,6 +2,7 @@ package openlore
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -55,6 +56,37 @@ func analyticsScopeServer() (*Server, Identity, Identity) {
 	alice := Identity{IdentityName: "alice", Principal: AuthenticatedPrincipal{IdentityName: "alice"}, Scopes: []string{ScopeFull}}
 	bob := Identity{IdentityName: "bob", Principal: AuthenticatedPrincipal{IdentityName: "bob"}, Scopes: []string{ScopeFull}}
 	return server, alice, bob
+}
+
+func TestDashboardMoveEventsRequireBothEndpointsInScope(t *testing.T) {
+	server, alice, _ := analyticsScopeServer()
+	events := sliceAnalyticsSource{
+		{ID: "alias", Type: "doc.write", Fields: map[string]any{"action": "move", "from": "/knowledge/old.md", "path": "/docs/new.md"}},
+		{ID: "private-source", Type: "doc.write", Fields: map[string]any{"action": "move", "from": "/docs/private/secret.md", "path": "/docs/new.md"}},
+		{ID: "private-destination", Type: "doc.write", Fields: map[string]any{"action": "move", "from": "/docs/old.md", "path": "/docs/private/secret.md"}},
+		{ID: "cross-prefix", Type: "doc.write", Fields: map[string]any{"action": "move", "from": "/sibling/old.md", "path": "/docs/new.md"}},
+		// Scalar inventory is independently visible, without revealing the
+		// private endpoint or carrying its usage into the readable path.
+		{ID: "inventory", Type: "doc.scalars", Fields: map[string]any{"action": "move", "path": "/docs/new.md"}},
+	}
+	for _, prefix := range []string{"/docs", "/"} {
+		t.Run(prefix, func(t *testing.T) {
+			source := &dashboardEventSource{server: server, identity: alice, prefix: prefix, source: events}
+			got := map[string]bool{}
+			if err := source.Scan(context.Background(), analytics.EventFilter{}, func(event analytics.Event) error {
+				got[event.ID] = true
+				if event.ID == "alias" && event.Fields["from"] != "/docs/old.md" {
+					t.Fatalf("uncanonicalized move source: %#v", event)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !got["alias"] || !got["inventory"] || got["private-source"] || got["private-destination"] || got["cross-prefix"] != (prefix == "/") {
+				t.Fatalf("visible events for %s = %v", prefix, got)
+			}
+		})
+	}
 }
 
 func TestDashboardEventSourceScopesPathsSearchesAndCorrelations(t *testing.T) {
@@ -135,6 +167,26 @@ func TestDashboardEventSourceOnlyCorrelatesCommandsAndPoisonsAmbiguousSession(t 
 		if got[id] {
 			t.Errorf("ambiguous event leaked: %s", id)
 		}
+	}
+}
+
+func TestDashboardEventSourceCorrelatesAcrossRangeBoundary(t *testing.T) {
+	server, alice, _ := analyticsScopeServer()
+	end := time.Now().UTC().Truncate(time.Hour)
+	events := sliceAnalyticsSource{
+		{ID: "command", Time: end.Add(-time.Second), Type: "command.exec", InvocationID: "invocation", Fields: map[string]any{"command": "cat"}},
+		{ID: "read", Time: end.Add(time.Second), Type: "doc.read", InvocationID: "invocation", ParentID: "command", Fields: map[string]any{"path": "/docs/readable.md"}},
+	}
+	got := map[string]bool{}
+	source := &dashboardEventSource{server: server, identity: alice, prefix: "/docs", source: events}
+	if err := source.Scan(context.Background(), analytics.EventFilter{From: end.Add(-time.Hour), To: end}, func(event analytics.Event) error {
+		got[event.ID] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !got["command"] || got["read"] {
+		t.Fatalf("boundary correlation = %#v, want only the in-range command", got)
 	}
 }
 
@@ -222,6 +274,106 @@ func TestAnalyticsEventClassifiesDirectAndDelegatedCallers(t *testing.T) {
 	}
 }
 
+func TestDashboardEventSourceStreamsLargeWindows(t *testing.T) {
+	server, alice, _ := analyticsScopeServer()
+	now := time.Now().UTC()
+	events := make(sliceAnalyticsSource, 0, 60001)
+	events = append(events, analytics.Event{ID: "command", Time: now, Type: "command.exec", InvocationID: "invocation"})
+	for i := range 60000 {
+		events = append(events, analytics.Event{ID: fmt.Sprint("read-", i), Time: now, Type: "doc.read", InvocationID: "invocation", Fields: map[string]any{"path": "/docs/readable.md"}})
+	}
+	source := &dashboardEventSource{server: server, identity: alice, prefix: "/docs", source: events}
+	count, command := 0, false
+	if err := source.Scan(context.Background(), analytics.EventFilter{}, func(event analytics.Event) error {
+		count++
+		command = command || event.ID == "command"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != len(events) || !command {
+		t.Fatalf("large window emitted %d of %d events, command=%v", count, len(events), command)
+	}
+}
+
+// appendingSource appends events to a file log after its first scan, as a
+// concurrent writer would between authorization passes. It appends whether the
+// caller scans a snapshot or the log directly.
+type appendingSource struct {
+	analytics.EventLog
+	appended bool
+	appendFn func()
+}
+
+func (s *appendingSource) afterScan() {
+	if !s.appended {
+		s.appended = true
+		s.appendFn()
+	}
+}
+
+func (s *appendingSource) Scan(ctx context.Context, filter analytics.EventFilter, fn func(analytics.Event) error) error {
+	defer s.afterScan()
+	return s.EventLog.Scan(ctx, filter, fn)
+}
+
+func (s *appendingSource) Snapshot(ctx context.Context) (analytics.EventSnapshot, error) {
+	snapshot, err := s.EventLog.(analytics.SnapshotEventSource).Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &appendingSnapshot{EventSnapshot: snapshot, source: s}, nil
+}
+
+type appendingSnapshot struct {
+	analytics.EventSnapshot
+	source *appendingSource
+}
+
+func (s *appendingSnapshot) Scan(ctx context.Context, filter analytics.EventFilter, fn func(analytics.Event) error) error {
+	defer s.source.afterScan()
+	return s.EventSnapshot.Scan(ctx, filter, fn)
+}
+
+func TestDashboardEventSourceIgnoresEventsAppendedBetweenPasses(t *testing.T) {
+	server, alice, _ := analyticsScopeServer()
+	log, err := analytics.OpenEventLog(t.TempDir(), analytics.LogOptions{Compress: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	ctx := context.Background()
+	// Recorder timestamps events before they are written, so late appends can
+	// carry times before the scan began.
+	at := time.Now().UTC().Add(-time.Second)
+	if err := log.Append(ctx, analytics.Event{ID: "readable", Time: at, Type: "doc.read", ParentID: "command", Fields: map[string]any{"path": "/docs/readable.md"}}); err != nil {
+		t.Fatal(err)
+	}
+	source := &appendingSource{EventLog: log, appendFn: func() {
+		// The command and a denied child arrive after correlations were proved.
+		// The command is mixed-scope and must not be emitted.
+		for _, event := range []analytics.Event{
+			{ID: "command", Time: at, Type: "command.exec"},
+			{ID: "denied", Time: at, Type: "doc.read", ParentID: "command", Fields: map[string]any{"path": "/docs/private/secret.md"}},
+		} {
+			if err := log.Append(ctx, event); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}}
+	got := map[string]bool{}
+	scoped := &dashboardEventSource{server: server, identity: alice, prefix: "/docs", source: source}
+	if err := scoped.Scan(ctx, analytics.EventFilter{}, func(event analytics.Event) error {
+		got[event.ID] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !source.appended || !got["readable"] || got["command"] || got["denied"] {
+		t.Fatalf("appended between passes=%v emitted=%v", source.appended, got)
+	}
+}
+
 func TestDashboardEventSourceDiscardsStalePolicySnapshot(t *testing.T) {
 	server, alice, _ := analyticsScopeServer()
 	policy, err := server.currentPolicy(alice)
@@ -249,5 +401,27 @@ func TestDashboardEventSourceDiscardsStalePolicySnapshot(t *testing.T) {
 	}
 	if len(alice.policySnapshot.Roles) != 1 {
 		t.Fatal("scan mutated caller snapshot")
+	}
+}
+
+func TestAnalyticsPolicyKeyIsStableAcrossEqualConfigurations(t *testing.T) {
+	key := func(readonly bool) string {
+		server, alice, _ := analyticsScopeServer()
+		// Pointer fields are reallocated by every configuration load.
+		docs := server.auth.Docsets["docs"]
+		docs.Readonly = new(readonly)
+		server.auth.Docsets["docs"] = docs
+		policy, err := server.currentPolicy(alice)
+		if err != nil {
+			t.Fatal(err)
+		}
+		alice.policySnapshot = &policy
+		return server.analyticsPolicyKey(alice)
+	}
+	if key(true) != key(true) {
+		t.Fatal("equal configurations produced different analytics keys")
+	}
+	if key(true) == key(false) {
+		t.Fatal("different configurations shared an analytics key")
 	}
 }

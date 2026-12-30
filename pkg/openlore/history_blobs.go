@@ -22,13 +22,17 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// Protect blobs between capture and publication of their journal references.
+var historyRetentionMu sync.RWMutex
+
 type CommitRecord struct {
-	ID          string        `json:"id,omitempty"`
-	Time        time.Time     `json:"time"`
-	Attribution Attribution   `json:"attribution"`
-	ChangeSet   vfs.ChangeSet `json:"change_set"`
-	Hash        string        `json:"hash,omitempty"`
-	Leaves      []LeafRecord  `json:"leaves,omitempty"`
+	ID                string            `json:"id,omitempty"`
+	Time              time.Time         `json:"time"`
+	Attribution       Attribution       `json:"attribution"`
+	ChangeSet         vfs.ChangeSet     `json:"change_set"`
+	Hash              string            `json:"hash,omitempty"`
+	Leaves            []LeafRecord      `json:"leaves,omitempty"`
+	DocstoreSnapshots map[string]string `json:"docstore_snapshots,omitempty"`
 }
 type LeafRecord struct {
 	Target        string           `json:"target"`
@@ -39,6 +43,7 @@ type LeafRecord struct {
 	AfterHash     string           `json:"after_hash,omitempty"`
 	AfterSize     int64            `json:"after_size,omitempty"`
 	BeforeUnknown bool             `json:"before_unknown,omitempty"`
+	Generated     bool             `json:"generated,omitempty"`
 }
 type BlobStats struct{ Objects, Bytes int64 }
 type HistoryGCStats struct{ Objects, Bytes int64 }
@@ -84,11 +89,19 @@ func (s *fileBlobStore) Put(ctx context.Context, hash string, r io.Reader) error
 	if err = os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err = os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(p), ".blob-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	err = errors.Join(err, f.Close())
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), p)
 }
 func (s *fileBlobStore) Get(_ context.Context, hash string) (io.ReadCloser, int64, error) {
 	p, err := s.object(hash)
@@ -160,6 +173,9 @@ func capturePreImages(ctx context.Context, fsys vfs.FileSystem, blobs BlobStore,
 			return nil
 		}
 		record := LeafRecord{Target: vfs.CleanPath(leaf.Target), Action: leaf.Action}
+		if leaf.Write != nil {
+			record.Generated = leaf.Write.Generated
+		}
 		if err == nil && !info.Dir {
 			record.BeforeExists = true
 			b, e := fsys.ReadFile(leaf.Target)
@@ -200,6 +216,23 @@ func fillAfter(leaves []LeafRecord, committed vfs.ChangeSet) []LeafRecord {
 	}
 	return leaves
 }
+
+// CommitJournal is the durable record sink used after a filesystem mutation.
+// Append can fail independently of the file commit; it is not a transaction
+// with the substrate. HistoryCursor is the separate replay/read interface.
+type CommitJournal interface {
+	Append(context.Context, CommitRecord) error
+}
+
+type fileCommitJournal string
+
+func (j fileCommitJournal) Append(ctx context.Context, record CommitRecord) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return appendCommitRecord(string(j), record)
+}
+
 func appendCommitRecord(file string, record CommitRecord) error {
 	commitJournalMu.Lock()
 	defer commitJournalMu.Unlock()
@@ -432,7 +465,7 @@ func (c *fileHistoryCursor) Next(ctx context.Context) (CommitRecord, bool, error
 	}
 	if errors.Is(err, io.EOF) {
 		if c.position.Segment != "" && c.position.Segment != filepath.Base(c.path) {
-			return CommitRecord{}, false, io.ErrUnexpectedEOF
+			return CommitRecord{}, false, errors.Join(io.ErrUnexpectedEOF, c.openCurrent())
 		}
 		// An append-only journal may be observed between the record write and
 		// its terminating newline. Do not consume that record until complete.
@@ -442,11 +475,13 @@ func (c *fileHistoryCursor) Next(ctx context.Context) (CommitRecord, bool, error
 		return CommitRecord{}, false, nil
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
-		return CommitRecord{}, false, err
+		return CommitRecord{}, false, errors.Join(err, c.openCurrent())
 	}
 	var r CommitRecord
 	if err := json.Unmarshal(line, &r); err != nil {
-		return CommitRecord{}, false, err
+		// The reader consumed bytes but the checkpoint did not. Rewind so a
+		// retry cannot silently skip corruption and checkpoint past it.
+		return CommitRecord{}, false, errors.Join(err, c.openCurrent())
 	}
 	c.position.Offset += int64(len(line))
 	c.position.LastID = r.ID
@@ -469,7 +504,7 @@ func (c *fileHistoryCursor) nextLocked(ctx context.Context) (CommitRecord, bool,
 	}
 	if errors.Is(err, io.EOF) {
 		if c.position.Segment != "" && c.position.Segment != filepath.Base(c.path) {
-			return CommitRecord{}, false, io.ErrUnexpectedEOF
+			return CommitRecord{}, false, errors.Join(io.ErrUnexpectedEOF, c.openCurrent())
 		}
 		if seekErr := c.openCurrent(); seekErr != nil {
 			return CommitRecord{}, false, seekErr
@@ -477,11 +512,11 @@ func (c *fileHistoryCursor) nextLocked(ctx context.Context) (CommitRecord, bool,
 		return CommitRecord{}, false, nil
 	}
 	if err != nil {
-		return CommitRecord{}, false, err
+		return CommitRecord{}, false, errors.Join(err, c.openCurrent())
 	}
 	var r CommitRecord
 	if err := json.Unmarshal(line, &r); err != nil {
-		return r, false, err
+		return CommitRecord{}, false, errors.Join(err, c.openCurrent())
 	}
 	c.position.Offset += int64(len(line))
 	c.position.LastID = r.ID
@@ -722,9 +757,18 @@ func RotateCommitJournal(ctx context.Context, file string, now time.Time, retent
 	}
 	var checkpoint *HistoryPosition
 	if len(protected) > 0 {
-		checkpoint = &protected[0]
-		if segment != "" && (checkpoint.Segment == "" || checkpoint.Segment == filepath.Base(file)) {
-			checkpoint.Segment = filepath.Base(segment) + ".zst"
+		position := protected[0]
+		checkpoint = &position
+		if retention > 0 && (position.Segment == "" || position.Segment == filepath.Base(file)) {
+			// The reader may have missed several rotations. Resolve its actual
+			// checkpoint (or the beginning), not merely the newest segment.
+			cursor := &fileHistoryCursor{path: file}
+			err := cursor.restorePositionLocked(position)
+			_ = cursor.Close()
+			if err != nil {
+				return err
+			}
+			position = cursor.Position()
 		}
 	}
 	return pruneHistory(ctx, filepath.Dir(file), now, retention, checkpoint)
@@ -787,16 +831,24 @@ func detachCommitJournal(file string, now time.Time) (string, int64, error) {
 	if err != nil || st.Size() == 0 || sameUTCDate(segmentDay, now) {
 		return "", 0, nil
 	}
-	name := fmt.Sprintf("commits-%s.jsonl", segmentDay.Format("2006-01-02"))
-	dst := filepath.Join(filepath.Dir(file), name)
-	for i := 1; ; i++ {
-		if _, plainErr := os.Stat(dst); errors.Is(plainErr, os.ErrNotExist) {
-			if _, compressedErr := os.Stat(dst + ".zst"); errors.Is(compressedErr, os.ErrNotExist) {
-				break
-			}
-		}
-		dst = filepath.Join(filepath.Dir(file), fmt.Sprintf("commits-%s-%d.jsonl", segmentDay.Format("2006-01-02"), i))
+	segments, err := (&fileHistoryCursor{path: file}).segments()
+	if err != nil {
+		return "", 0, err
 	}
+	day := segmentDay.Format("2006-01-02")
+	sequence := 0
+	for _, segment := range segments {
+		if segmentDate, index := historySegmentOrder(segment); segmentDate == day {
+			sequence = max(sequence, index+1)
+		}
+	}
+	// Never fill a retention-created gap: cursors and pruning use this
+	// sequence as append order, so a new segment must sort after survivors.
+	name := fmt.Sprintf("commits-%s.jsonl", day)
+	if sequence > 0 {
+		name = fmt.Sprintf("commits-%s-%d.jsonl", day, sequence)
+	}
+	dst := filepath.Join(filepath.Dir(file), name)
 	if err := os.Rename(file, dst); err != nil {
 		return "", 0, err
 	}
@@ -940,6 +992,10 @@ func historySegmentBefore(name string, protected *HistoryPosition) bool {
 // GarbageCollectHistoryBlobs first validates every retained journal record,
 // then deletes objects not referenced by any record. Corruption causes no deletes.
 func GarbageCollectHistoryBlobs(ctx context.Context, historyDir string) (HistoryGCStats, error) {
+	historyRetentionMu.Lock()
+	defer historyRetentionMu.Unlock()
+	docstoreMu.Lock()
+	defer docstoreMu.Unlock()
 	active := filepath.Join(historyDir, "commits.jsonl")
 	if b, err := os.ReadFile(active); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return HistoryGCStats{}, err
@@ -954,6 +1010,23 @@ func GarbageCollectHistoryBlobs(ctx context.Context, historyDir string) (History
 		defer closer.Close()
 	}
 	refs := map[string]struct{}{}
+	d := &Docstore{dir: filepath.Join(filepath.Dir(historyDir), "docstore")}
+	states, err := d.states()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return HistoryGCStats{}, err
+	}
+	for _, state := range states {
+		for _, snap := range state.Snapshots {
+			for _, f := range snap.Files {
+				refs[f.SHA256] = struct{}{}
+			}
+		}
+		for _, snap := range state.Pending {
+			for _, f := range snap.Files {
+				refs[f.SHA256] = struct{}{}
+			}
+		}
+	}
 	for {
 		r, ok, e := c.Next(ctx)
 		if e != nil {

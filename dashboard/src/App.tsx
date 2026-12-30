@@ -1,9 +1,39 @@
-import { useCallback, useEffect, useState } from "react";
-import { Analytics, analyticsTabs } from "./Analytics";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
+import {
+  Analytics,
+  AnalyticsProgress,
+  ProcessingContext,
+  analyticsTabs,
+  formatDate,
+  processingState,
+  type ProcessingItem,
+} from "./Analytics";
 import { APIError, api } from "./api";
 import { FileReader, MobileDetails, Sheet } from "./FileReader";
+import { FileTabs } from "./FileTabs";
+import { FuzzyFinder, finderShortcut, isFinderShortcut } from "./FuzzyFinder";
 import { useAsync } from "./hooks";
-import { SettingsIcon } from "./icons";
+import {
+  CloseIcon,
+  CopyIcon,
+  FileIcon,
+  FolderIcon,
+  InfoIcon,
+  LinkIcon,
+  MenuIcon,
+  RefreshIcon,
+  SearchIcon,
+  SettingsIcon,
+} from "./icons";
+import { SetupTree, SetupView, useSetup } from "./Setup";
+import { SourcesTree, SourcesView } from "./Sources";
+import { ThemeToggle } from "./ThemeToggle";
 import {
   defaults,
   readPreferences,
@@ -14,15 +44,10 @@ import {
 import { Tree } from "./Tree";
 import type { AnalyticsTab, Session } from "./types";
 
-type View = "analytics" | "files";
+type View = "analytics" | "files" | "setup" | "sources";
 type Route = { view: View; path: string; tab: AnalyticsTab };
 type SheetName =
-  | "folders"
-  | "open"
-  | "details"
-  | "analytics"
-  | "settings"
-  | null;
+  "folders" | "open" | "details" | "analytics" | "settings" | "status" | null;
 const name = (path: string) =>
   path.split("/").filter(Boolean).at(-1) || "Workspace";
 const ancestors = (path: string) => [
@@ -51,8 +76,14 @@ function readRoute(session: Session): Route {
     }
     return { view: "files", path, tab };
   }
+  const view = query.get("view");
   return {
-    view: query.get("view") === "analytics" ? "analytics" : "files",
+    view:
+      view === "analytics" ||
+      view === "setup" ||
+      (view === "sources" && session.sources)
+        ? view
+        : "files",
     path: query.get("path") || "/",
     tab,
   };
@@ -86,27 +117,53 @@ export function App() {
       document.removeEventListener("visibilitychange", visible);
     };
   }, [session.refresh]);
-  if (session.error)
+  const error = session.error instanceof APIError ? session.error : null;
+  // Next steps mean the server is not configured for browser sign-in yet,
+  // so a login link would only lead to another error.
+  const steps = error?.nextSteps ?? [];
+  const signInURL =
+    error?.status === 401 && steps.length === 0 ? loginURL(error.loginURL) : "";
+  useEffect(() => {
+    // The passkey page is the sign-in page; an interstitial would only add a
+    // click. Replace history so Back does not bounce through this redirect.
+    if (signInURL) location.replace(signInURL);
+  }, [signInURL]);
+  if (signInURL)
+    return (
+      <main className="startup" role="status">
+        Opening sign-in…
+      </main>
+    );
+  if (session.error) {
     return (
       <main className="startup">
         <div className="brand">
-          <b>O</b> OpenLore
+          OpenLore
+          <span className="brand-slash" aria-hidden="true">
+            /
+          </span>
         </div>
-        <h1>
-          {session.error instanceof APIError && session.error.status === 401
-            ? "Sign in to OpenLore"
-            : "Dashboard unavailable"}
-        </h1>
+        <h1>Dashboard not ready</h1>
         <p>{session.error.message}</p>
-        {session.error instanceof APIError && session.error.status === 401 ? (
-          <a className="primary button" href={loginURL(session.error.loginURL)}>
-            Continue to sign in
-          </a>
-        ) : (
-          <button onClick={session.refresh}>Retry</button>
+        {steps.length === 1 && (
+          <p className="next-step">
+            <strong>Next step:</strong> {steps[0]}
+          </p>
         )}
+        {steps.length > 1 && (
+          <div className="next-step">
+            <strong>Next steps:</strong>
+            <ol>
+              {steps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+          </div>
+        )}
+        <button onClick={session.refresh}>Retry</button>
       </main>
     );
+  }
   if (!session.data)
     return (
       <main className="startup" role="status">
@@ -122,16 +179,57 @@ function Workspace({ session }: { session: Session }) {
   const [prefsKey, setPrefsKey] = useState("");
   const [activeFile, setActiveFile] = useState("");
   const [fileLocation, setFileLocation] = useState("/");
-  const [scope, setScope] = useState(route.path);
+  const [scope, setScope] = useState(route.view === "setup" ? "/" : route.path);
   const [ready, setReady] = useState(false);
   const [routeError, setRouteError] = useState("");
   const [sheet, setSheet] = useState<SheetName>(null);
+  const [finder, setFinder] = useState(false);
   const [mode, setMode] = useState<"preview" | "source">("preview");
   const [collapsed, setCollapsed] = useState(false);
+  const [resizing, setResizing] = useState(false);
+  const treeDrag = useRef<{
+    pointer: number;
+    x: number;
+    width: number;
+  } | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const resize = () => setViewportWidth(window.innerWidth);
+    addEventListener("resize", resize);
+    return () => removeEventListener("resize", resize);
+  }, []);
   const [days, setDays] = useState(30);
   const [computed, setComputed] = useState("");
+  const [processing, setProcessing] = useState<Record<string, ProcessingItem>>(
+    {},
+  );
+  const reportProcessing = useCallback(
+    (key: string, item: ProcessingItem | null) =>
+      setProcessing((current) => {
+        if (item) return { ...current, [key]: item };
+        if (!(key in current)) return current;
+        const { [key]: _removed, ...rest } = current;
+        return rest;
+      }),
+    [],
+  );
+  const processingItems = Object.values(processing);
+  const processingStatus = processingState(processingItems);
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState("");
+  // Setup loads the first time its view opens and stays loaded afterwards so
+  // returning to it does not refetch.
+  const [setupVisited, setSetupVisited] = useState(route.view === "setup");
+  useEffect(() => {
+    if (route.view === "setup") setSetupVisited(true);
+  }, [route.view]);
+  const setup = useSetup(setupVisited);
+  const sources = useAsync(
+    (signal) => api.sources(signal),
+    [],
+    route.view === "sources",
+    true,
+  );
   const setPreference = (patch: Partial<Preferences>) =>
     setPrefs((p) => ({ ...p, ...patch }));
 
@@ -179,7 +277,8 @@ function Workspace({ session }: { session: Session }) {
       });
       setPrefsKey(key);
       setRoute(next);
-      setScope(next.path);
+      if (next.view === "analytics" || next.view === "files")
+        setScope(next.path);
       if (next.view === "files") setFileLocation(next.path);
       setActiveFile(file);
       setRouteError(error);
@@ -195,6 +294,15 @@ function Workspace({ session }: { session: Session }) {
     const timer = setTimeout(() => setToast(""), 3000);
     return () => clearTimeout(timer);
   }, [toast]);
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (!isFinderShortcut(event)) return;
+      event.preventDefault();
+      setFinder(true);
+    };
+    addEventListener("keydown", shortcut);
+    return () => removeEventListener("keydown", shortcut);
+  }, []);
 
   const navigate = useCallback(
     (view: View, path: string, tab: AnalyticsTab = route.tab) => {
@@ -203,6 +311,9 @@ function Workspace({ session }: { session: Session }) {
       setRoute(next);
       setRouteError("");
       setSheet(null);
+      // Setup paths are config files, not knowledge; they never move the
+      // analytics scope, the files location, or the expanded tree.
+      if (view === "setup" || view === "sources") return;
       if (view === "analytics") setScope(path);
       else setFileLocation(path);
       setPrefs((p) => ({
@@ -229,6 +340,10 @@ function Workspace({ session }: { session: Session }) {
   };
   const selectFile = (path: string) =>
     route.view === "analytics" ? navigate("analytics", path) : openFile(path);
+  const findFile = (path: string) => {
+    setFinder(false);
+    selectFile(path);
+  };
   useEffect(() => {
     let controller: AbortController | undefined;
     const pop = async () => {
@@ -239,6 +354,7 @@ function Workspace({ session }: { session: Session }) {
       setRoute(next);
       setRouteError("");
       setSheet(null);
+      if (next.view === "setup" || next.view === "sources") return;
       if (next.view === "analytics") {
         setScope(next.path);
         return;
@@ -277,10 +393,10 @@ function Workspace({ session }: { session: Session }) {
       setToast("Clipboard unavailable. Select and copy the path instead.");
     }
   };
-  const closeFile = (path: string) => {
-    const remaining = prefs.openPaths.filter((p) => p !== path);
+  const closeFiles = (paths: string[]) => {
+    const remaining = prefs.openPaths.filter((p) => !paths.includes(p));
     setPreference({ openPaths: remaining });
-    if (activeFile === path) {
+    if (paths.includes(activeFile)) {
       setActiveFile(remaining.at(-1) || "");
       navigate("files", remaining.at(-1) || "/");
     }
@@ -301,19 +417,31 @@ function Workspace({ session }: { session: Session }) {
     onFile: selectFile,
     onFolder: openFolder,
   };
+  const maxTreeWidth = Math.max(180, Math.min(600, viewportWidth - 400));
+  const treeWidth = Math.min(
+    prefs.treeWidth ?? (viewportWidth <= 1100 ? 210 : 252),
+    maxTreeWidth,
+  );
+  const resizeTree = (width: number) =>
+    setPreference({ treeWidth: Math.max(180, Math.min(maxTreeWidth, width)) });
   return (
-    <div className={`app ${view}${collapsed ? " tree-collapsed" : ""}`}>
+    <div
+      className={`app ${view}${session.sources ? " has-sources" : ""}${collapsed ? " tree-collapsed" : ""}${resizing ? " tree-resizing" : ""}`}
+      style={{ "--tree-width": `${treeWidth}px` } as CSSProperties}
+    >
       <header className="topbar">
         <button
           className="tree-toggle"
           aria-label={collapsed ? "Expand tree" : "Collapse tree"}
           onClick={() => setCollapsed(!collapsed)}
         >
-          ☰
+          <MenuIcon />
         </button>
         <div className="brand">
-          <b>O</b>
           <span>OpenLore</span>
+          <span className="brand-slash" aria-hidden="true">
+            /
+          </span>
         </div>
         <nav aria-label="Workspace views">
           <button
@@ -334,12 +462,119 @@ function Workspace({ session }: { session: Session }) {
           >
             Files{prefs.openPaths.length ? ` ${prefs.openPaths.length}` : ""}
           </button>
+          <button
+            aria-current={view === "setup"}
+            onClick={() => navigate("setup", view === "setup" ? path : "/")}
+          >
+            Setup
+          </button>
+          {session.sources && (
+            <button
+              aria-current={view === "sources"}
+              onClick={() =>
+                navigate("sources", view === "sources" ? path : "/")
+              }
+            >
+              Sources
+            </button>
+          )}
         </nav>
         <span className="identity">{session.identity}</span>
+        <button
+          className="finder-toggle"
+          aria-label="Find file"
+          aria-keyshortcuts="Control+P Meta+P"
+          title={`Find file (${finderShortcut})`}
+          onClick={() => setFinder(true)}
+        >
+          <SearchIcon />
+          <span>Find</span>
+          <kbd aria-hidden="true">{finderShortcut}</kbd>
+        </button>
+        <ThemeToggle />
       </header>
-      {!collapsed && <Tree {...treeProps} />}
+      {!collapsed &&
+        (view === "sources" ? (
+          <SourcesTree
+            sources={sources}
+            selected={path}
+            onSelect={(p) => navigate("sources", p)}
+          />
+        ) : view === "setup" ? (
+          <SetupTree
+            setup={setup}
+            selected={path}
+            onSelect={(p) => navigate("setup", p)}
+          />
+        ) : (
+          <Tree {...treeProps} />
+        ))}
+      {!collapsed && (
+        <div
+          className="tree-resizer"
+          role="separator"
+          aria-label="Resize file tree"
+          aria-orientation="vertical"
+          aria-valuemin={180}
+          aria-valuemax={maxTreeWidth}
+          aria-valuenow={treeWidth}
+          tabIndex={0}
+          title="Drag to resize; double-click to reset"
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            event.currentTarget.focus();
+            event.currentTarget.setPointerCapture(event.pointerId);
+            treeDrag.current = {
+              pointer: event.pointerId,
+              x: event.clientX,
+              width: treeWidth,
+            };
+            setResizing(true);
+          }}
+          onPointerMove={(event) => {
+            const drag = treeDrag.current;
+            if (drag?.pointer === event.pointerId)
+              resizeTree(drag.width + event.clientX - drag.x);
+          }}
+          onPointerUp={(event) => {
+            if (treeDrag.current?.pointer === event.pointerId)
+              event.currentTarget.releasePointerCapture(event.pointerId);
+          }}
+          onLostPointerCapture={() => {
+            treeDrag.current = null;
+            setResizing(false);
+          }}
+          onDoubleClick={() => setPreference({ treeWidth: null })}
+          onKeyDown={(event) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key))
+              return;
+            event.preventDefault();
+            const width =
+              event.key === "Home"
+                ? 180
+                : event.key === "End"
+                  ? maxTreeWidth
+                  : treeWidth + (event.key === "ArrowRight" ? 10 : -10);
+            resizeTree(width);
+          }}
+        />
+      )}
       <main className="workspace">
-        {routeError ? (
+        {view === "sources" ? (
+          <SourcesView
+            sources={sources}
+            store={path}
+            onSelect={(p) => navigate("sources", p)}
+          />
+        ) : view === "setup" ? (
+          <SetupView
+            setup={setup}
+            path={path}
+            onSelect={(p) => navigate("setup", p)}
+            onCopy={(value) => void copy(value)}
+          />
+        ) : routeError ? (
           <div className="state error" role="alert">
             {routeError}
             <button onClick={() => openFolder("/")}>Browse workspace</button>
@@ -374,7 +609,7 @@ function Workspace({ session }: { session: Session }) {
                     title="Copy agent path"
                     onClick={() => void copy(path)}
                   >
-                    □
+                    <CopyIcon />
                   </button>
                   <button
                     className="icon-button"
@@ -382,7 +617,7 @@ function Workspace({ session }: { session: Session }) {
                     title="Copy URL"
                     onClick={() => void copy(location.href)}
                   >
-                    ↗
+                    <LinkIcon />
                   </button>
                 </div>
                 <h1>{name(path)}</h1>
@@ -393,7 +628,22 @@ function Workspace({ session }: { session: Session }) {
                   aria-label="Refresh analytics"
                   onClick={() => setRevision((r) => r + 1)}
                 >
-                  ↻<span>Refresh</span>
+                  <RefreshIcon />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  className="status-button"
+                  data-state={processingStatus}
+                  aria-label={`Analytics status: ${statusLabel[processingStatus]}`}
+                  title={statusLabel[processingStatus]}
+                  onClick={() => setSheet("status")}
+                >
+                  {processingStatus === "ready" ? (
+                    <InfoIcon />
+                  ) : (
+                    <span className="status-indicator" aria-hidden="true" />
+                  )}
+                  <span>Status</span>
                 </button>
                 <button
                   aria-label="Settings"
@@ -404,42 +654,31 @@ function Workspace({ session }: { session: Session }) {
                 </button>
               </div>
             </div>
-            <Analytics
-              key={revision}
-              path={path}
-              tab={tab}
-              days={days}
-              onDays={setDays}
-              ratio={prefs.ratio}
-              contextWindow={prefs.contextWindow}
-              canAccess={session.access}
-              onTab={(t) => navigate("analytics", path, t)}
-              onScope={(p) => navigate("analytics", p, tab)}
-              onFile={openFile}
-              onComputed={setComputed}
-            />
+            <ProcessingContext value={reportProcessing}>
+              <Analytics
+                key={revision}
+                path={path}
+                tab={tab}
+                days={days}
+                onDays={setDays}
+                ratio={prefs.ratio}
+                contextWindow={prefs.contextWindow}
+                canAccess={session.access}
+                onTab={(t) => navigate("analytics", path, t)}
+                onScope={(p) => navigate("analytics", p, tab)}
+                onFile={openFile}
+                onComputed={setComputed}
+              />
+            </ProcessingContext>
           </>
         ) : (
           <>
-            <div className="file-tabs" role="tablist" aria-label="Open files">
-              {prefs.openPaths.map((p) => (
-                <div className={p === activeFile ? "active" : ""} key={p}>
-                  <button
-                    role="tab"
-                    aria-selected={p === activeFile}
-                    onClick={() => openFile(p)}
-                  >
-                    {name(p)}
-                  </button>
-                  <button
-                    aria-label={`Close ${name(p)}`}
-                    onClick={() => closeFile(p)}
-                  >
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
+            <FileTabs
+              paths={prefs.openPaths}
+              active={activeFile}
+              onOpen={openFile}
+              onClose={closeFiles}
+            />
             {activeFile ? (
               <FileReader
                 key={activeFile}
@@ -449,6 +688,7 @@ function Workspace({ session }: { session: Session }) {
                 onMode={setMode}
                 onFile={openFile}
                 onAnalytics={() => navigate("analytics", activeFile, "usage")}
+                onCopy={(value) => void copy(value)}
                 contextWindow={prefs.contextWindow}
                 ratio={prefs.ratio}
                 scrollPosition={prefs.positions[activeFile] || 0}
@@ -460,36 +700,97 @@ function Workspace({ session }: { session: Session }) {
                 }
               />
             ) : (
-              <FolderBrowser
-                path={path}
-                onFile={openFile}
-                onFolder={openFolder}
-              />
+              <section
+                className="file-empty"
+                aria-labelledby="file-empty-title"
+              >
+                <div className="file-empty-icon">
+                  <FileIcon />
+                </div>
+                <h1 id="file-empty-title">Open a file</h1>
+                <p>
+                  Choose a file from the knowledge tree to read it, inspect its
+                  details, and view its source.
+                </p>
+                <button
+                  className="primary mobile-only"
+                  onClick={() => setSheet("folders")}
+                >
+                  Browse files
+                </button>
+              </section>
             )}
           </>
         )}
       </main>
       <nav className="mobile-nav" aria-label="Mobile workspace">
-        <button onClick={() => setSheet("folders")}>▱ Folders</button>
+        <button aria-haspopup="dialog" onClick={() => setSheet("folders")}>
+          {view === "sources" ? (
+            <>
+              <FolderIcon />
+              <span>Sources</span>
+            </>
+          ) : view === "setup" ? (
+            <>
+              <SettingsIcon /> <span>Configuration</span>
+            </>
+          ) : (
+            <>
+              <FolderIcon /> <span>Folders</span>
+            </>
+          )}
+        </button>
         {view === "files" && (
-          <button onClick={() => setSheet("open")}>
-            Open files · {prefs.openPaths.length} ⌃
+          <button aria-haspopup="dialog" onClick={() => setSheet("open")}>
+            <FileIcon /> <span>Open files · {prefs.openPaths.length}</span>
           </button>
         )}
-        <button
-          disabled={view === "files" && !activeFile}
-          onClick={() => setSheet(view === "files" ? "details" : "analytics")}
-        >
-          {view === "files"
-            ? "ⓘ Details"
-            : `${analyticsTabs.find((t) => t.id === tab)?.glyph} ${analyticsTabs.find((t) => t.id === tab)?.label}`}{" "}
-          ⌃
-        </button>
+        {(view === "analytics" || view === "files") && (
+          <button
+            aria-haspopup="dialog"
+            disabled={view === "files" && !activeFile}
+            onClick={() => setSheet(view === "files" ? "details" : "analytics")}
+          >
+            {view === "files" ? (
+              <>
+                <InfoIcon /> <span>Details</span>
+              </>
+            ) : (
+              <>
+                {analyticsTabs.find((t) => t.id === tab)?.icon}
+                <span>{analyticsTabs.find((t) => t.id === tab)?.label}</span>
+              </>
+            )}
+          </button>
+        )}
       </nav>
       {sheet === "folders" && (
-        <Sheet title="Folders" onClose={() => setSheet(null)}>
+        <Sheet
+          title={
+            view === "setup"
+              ? "Configuration"
+              : view === "sources"
+                ? "Sources"
+                : "Folders"
+          }
+          onClose={() => setSheet(null)}
+        >
           <div className="sheet-tree">
-            <Tree {...treeProps} onFolder={undefined} />
+            {view === "sources" ? (
+              <SourcesTree
+                sources={sources}
+                selected={path}
+                onSelect={(p) => navigate("sources", p)}
+              />
+            ) : view === "setup" ? (
+              <SetupTree
+                setup={setup}
+                selected={path}
+                onSelect={(p) => navigate("setup", p)}
+              />
+            ) : (
+              <Tree {...treeProps} onFolder={undefined} />
+            )}
           </div>
         </Sheet>
       )}
@@ -508,9 +809,9 @@ function Workspace({ session }: { session: Session }) {
                   </button>
                   <button
                     aria-label={`Close ${name(p)}`}
-                    onClick={() => closeFile(p)}
+                    onClick={() => closeFiles([p])}
                   >
-                    ×
+                    <CloseIcon />
                   </button>
                 </div>
               ))
@@ -545,7 +846,7 @@ function Workspace({ session }: { session: Session }) {
                   onClick={() => navigate("analytics", path, t.id)}
                 >
                   <span>
-                    {t.glyph} {t.label}
+                    {t.icon} {t.label}
                   </span>
                   {t.id === tab && "✓"}
                 </button>
@@ -589,6 +890,30 @@ function Workspace({ session }: { session: Session }) {
           </div>
         </Sheet>
       )}
+      {sheet === "status" && (
+        <Sheet title="Analytics status" onClose={() => setSheet(null)}>
+          {processingItems.length > 0 && (
+            <section
+              className="analytics-processing"
+              aria-label="Background analytics"
+            >
+              {Object.entries(processing).map(([key, item]) => (
+                <AnalyticsProgress key={key} {...item} />
+              ))}
+            </section>
+          )}
+          <AnalyticsStatusPanel />
+        </Sheet>
+      )}
+      {finder && (
+        <FuzzyFinder
+          identity={session.identity}
+          scope="/"
+          recent={prefs.openPaths}
+          onFile={findFile}
+          onClose={() => setFinder(false)}
+        />
+      )}
       {toast && (
         <div className="toast" role="status">
           {toast}
@@ -598,55 +923,78 @@ function Workspace({ session }: { session: Session }) {
   );
 }
 
-function FolderBrowser({
-  path,
-  onFile,
-  onFolder,
-}: {
-  path: string;
-  onFile: (path: string) => void;
-  onFolder: (path: string) => void;
-}) {
-  const state = useAsync((signal) => api.tree(path, signal), [path]);
-  if (state.loading)
-    return <div className="state loading">Loading folder…</div>;
-  if (state.error)
+const statusLabel = {
+  updating: "Processing analytics",
+  failed: "Analytics processing failed",
+  notice: "Analytics notes available",
+  ready: "Analytics up to date",
+} as const;
+
+function AnalyticsStatusPanel() {
+  const status = useAsync(
+    (signal) => api.analyticsStatus(signal),
+    [],
+    true,
+    true,
+  );
+  const activity = status.data?.activity;
+  const refresh = status.refresh;
+  useEffect(() => {
+    if (status.loading || activity?.state !== "updating") return;
+    const timer = window.setTimeout(refresh, 2000);
+    return () => window.clearTimeout(timer);
+  }, [status.loading, activity?.state, refresh]);
+  if (status.error && !activity)
     return (
-      <div className="state error">
-        <p>{state.error.message}</p>
-        <button onClick={state.refresh}>Retry</button>
-      </div>
+      <p className="coverage-note" role="alert">
+        {status.error.message}
+      </p>
     );
+  if (!activity)
+    return (
+      <p className="coverage-note" role="status">
+        Loading analytics status…
+      </p>
+    );
+  const processed = activity.complete
+    ? "All retained history"
+    : activity.processed_since
+      ? `Back to ${formatDate(activity.processed_since)}`
+      : "Starting with the most recent activity";
+  const state = {
+    ready: "Up to date",
+    updating: "Processing history",
+    failed: "Processing stopped",
+    disabled: "Processing paused",
+    unavailable: "Unavailable",
+  }[activity.state];
   return (
-    <section className="folder-browser">
-      <h2>{name(path)}</h2>
-      <p>{state.data?.entries.length || 0} items</p>
-      {path !== "/" && (
-        <button
-          className="folder-up"
-          onClick={() => onFolder(path.slice(0, path.lastIndexOf("/")) || "/")}
-        >
-          ↑ Parent folder
-        </button>
+    <div className="settings analytics-status">
+      <dl>
+        <div>
+          <dt>Activity analytics</dt>
+          <dd>{state}</dd>
+        </div>
+        <div>
+          <dt>Processed</dt>
+          <dd>{processed}</dd>
+        </div>
+        {activity.latest_event && (
+          <div>
+            <dt>Latest activity</dt>
+            <dd>{new Date(activity.latest_event).toLocaleString("en-GB")}</dd>
+          </div>
+        )}
+      </dl>
+      {activity.error && (
+        <p className="coverage-note" role="alert">
+          {activity.error}
+        </p>
       )}
-      <div className="folder-list">
-        {state.data?.entries.map((entry) => (
-          <button
-            key={entry.path}
-            onClick={() =>
-              entry.directory ? onFolder(entry.path) : onFile(entry.path)
-            }
-          >
-            <span>{entry.directory ? "▱" : "≡"}</span>
-            <strong>{entry.name}</strong>
-            <small>
-              {entry.directory
-                ? "Folder"
-                : `${entry.bytes.toLocaleString()} bytes`}
-            </small>
-          </button>
-        ))}
-      </div>
-    </section>
+      <p>
+        Recent activity is processed first. Time ranges appear as soon as all of
+        their activity is processed.
+      </p>
+    </div>
   );
 }

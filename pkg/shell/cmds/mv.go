@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"syscall"
 
 	"github.com/aakarim/go-openlore/pkg/vfs"
 )
@@ -85,6 +86,7 @@ func CmdMv(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 			{Target: resolvedSource, Action: vfs.ChangeActionRemoveAll, RemoveAll: &vfs.RemoveAllChange{Opts: vfs.RemoveOpts{Expected: snapshot}}},
 		}, Moves: []vfs.Move{{From: 1, To: 0}}})
 		if err == nil {
+			warnMovedReferences(ctx, resolvedSource, errW)
 			return 0
 		}
 		var pending *vfs.PendingChangeError
@@ -95,6 +97,10 @@ func CmdMv(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 		var stale *vfs.TreeStaleError
 		if errors.As(err, &stale) {
 			fmt.Fprintf(errW, "mv: %s: source changed concurrently; destination was not written\n", source)
+			return 1
+		}
+		if errors.Is(err, syscall.ENOTSUP) {
+			fmt.Fprintf(errW, "mv: %s: this session's filesystem does not support atomic moves; nothing was changed\n", source)
 			return 1
 		}
 		return writeResultMsg(errW, "mv", destination, err)
@@ -111,6 +117,7 @@ func CmdMv(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 	}
 	err = wfs.RemoveAll(resolvedSource, vfs.RemoveOpts{Expected: snapshot})
 	if err == nil {
+		warnMovedReferences(ctx, resolvedSource, errW)
 		return 0
 	}
 	var pending *vfs.PendingChangeError
@@ -124,7 +131,7 @@ func CmdMv(ctx CmdContext, args []string, w io.Writer, errW io.Writer, stdin io.
 		return 1
 	}
 	if errors.Is(err, vfs.ErrReadOnly) {
-		fmt.Fprintf(errW, "mv: %s: read-only filesystem\n", source)
+		fmt.Fprintf(errW, "mv: %s: %s\n", source, err)
 	} else {
 		fmt.Fprintf(errW, "mv: cannot remove %s: %s\n", source, err)
 	}

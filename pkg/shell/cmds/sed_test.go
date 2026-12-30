@@ -30,6 +30,47 @@ func TestSedSubstitutionWithSpaces(t *testing.T) {
 	}
 }
 
+func TestSedRejectsUnsupportedOptionBeforeProcessing(t *testing.T) {
+	fs := testFS()
+	original, err := fs.ReadFile("/docs/readme.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, errOut, code := execCmd(t, fs, "sed -E -i 's/Hello/Goodbye/' /docs/readme.md")
+	if code == 0 || out != "" || !strings.Contains(errOut, `sed: unknown option "-E"`) {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want named option error", code, out, errOut)
+	}
+	content, err := fs.ReadFile("/docs/readme.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != string(original) {
+		t.Fatalf("unsupported option modified file: got %q, want %q", content, original)
+	}
+}
+
+func TestSedOptionTerminator(t *testing.T) {
+	fs := testFS()
+	fs.AddFile("/-input", "foo\n")
+
+	t.Run("filename beginning with dash", func(t *testing.T) {
+		out, errOut, code := execCmd(t, fs, "sed -- 's/foo/bar/' -input")
+		if code != 0 || out != "bar\n" || errOut != "" {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+	})
+
+	t.Run("option-like expression", func(t *testing.T) {
+		// After --, "-n" is the expression (not the quiet option), so it is
+		// parsed as the unsupported command '-', as in GNU sed.
+		out, errOut, code := execCmd(t, fs, "echo foo | sed -- -n")
+		if code == 0 || out != "" || !strings.Contains(errOut, "sed: unsupported command '-' in expression '-n'") {
+			t.Fatalf("code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+	})
+}
+
 func TestSedSubstitutionGlobal(t *testing.T) {
 	fs := testFS()
 	out, _, code := execCmd(t, fs, "cat /docs/notes.txt | sed 's/apple/APPLE/g'")
@@ -109,6 +150,73 @@ func TestSedSubstitutionReplacementEscapes(t *testing.T) {
 	}
 }
 
+func TestSedAddressUsesBasicRegexp(t *testing.T) {
+	tests := []struct {
+		name, options, expr, input, want string
+	}{
+		{"literal alternation", "", `/a|b/d`, "a\na|b\nkeep\n", "a\nkeep\n"},
+		{"literal parentheses", "", `/x(y)/d`, "xy\nx(y)\nkeep\n", "xy\nkeep\n"},
+		{"unbalanced literal parenthesis", "", `/y) z/d`, "x](y) z\nkeep\n", "keep\n"},
+		{"escaped alternation", "", `/a\|b/d`, "a\nb\nkeep\n", "keep\n"},
+		{"interval", "", `/^a\{1,2\}$/d`, "a\naa\naaa\n", "aaa\n"},
+		{"open interval", "", `/^a\{2,\}$/d`, "a\naa\naaa\n", "a\n"},
+		{"literal braces", "", `/a{1/d`, "a{1\nkeep\n", "keep\n"},
+		{"escaped backslash", "", `/a\\{1/d`, "a\\{1\nkeep\n", "keep\n"},
+		{"braces in class", "", `/^[\{]$/d`, "{\nkeep\n", "keep\n"},
+		{"literal closing bracket in class", "", `/^[]\{]$/d`, "]\n{\nkeep\n", "keep\n"},
+		{"negated class", "", `/^[^]\{]$/d`, "]\n{\na\n", "]\n{\n"},
+		{"POSIX class", "", `/^[[:alpha:]\{]$/d`, "a\n{\nkeep\n", "keep\n"},
+		{"print", "-n", `/x(y)/p`, "xy\nx(y)\n", "x(y)\n"},
+		{"append", "", `/x(y)/a added`, "xy\nx(y)\n", "xy\nx(y)\nadded\n"},
+		{"substitute", "", `/x(y)/s/x/X/`, "xy\nx(y)\n", "xy\nX(y)\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := testFS()
+			fs.AddFile("/docs/address.txt", tt.input)
+			out, errOut, code := execCmd(t, fs, "sed "+tt.options+" '"+tt.expr+"' /docs/address.txt")
+			if code != 0 || errOut != "" || out != tt.want {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want %q", code, out, errOut, tt.want)
+			}
+			out, errOut, code = execCmd(t, fs, "sed -i "+tt.options+" '"+tt.expr+"' /docs/address.txt")
+			content, err := fs.ReadFile("/docs/address.txt")
+			if code != 0 || out != "" || errOut != "" || err != nil || string(content) != tt.want {
+				t.Fatalf("in-place: code=%d stdout=%q stderr=%q content=%q err=%v, want %q", code, out, errOut, content, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSedRejectsInvalidAddressesBeforeWriting(t *testing.T) {
+	for _, tt := range []struct{ expr, wantErr string }{
+		{`/[/d`, "invalid regex in address"},
+		{`1,/[/d`, "invalid regex in address"},
+		{`/a\{1/d`, "invalid regex in address"},
+		{`1,/a\{1/d`, "invalid regex in address"},
+		{`/a\{x\}/d`, "invalid regex in address"},
+		{`1,/a\{x\}/d`, "invalid regex in address"},
+		{`/a\{1,2,3\}/d`, "invalid regex in address"},
+		{`/a\{\}/d`, "invalid regex in address"},
+		{`/a\{1}/d`, "invalid regex in address"},
+		{`/unterminated`, "unterminated address"},
+		{`\#a/b#d`, "unsupported command"},
+	} {
+		t.Run(tt.expr, func(t *testing.T) {
+			fs := testFS()
+			const original = "one\ntwo\n"
+			fs.AddFile("/docs/address.txt", original)
+			out, errOut, code := execCmd(t, fs, "sed -i -e '1d' -e '"+tt.expr+"' /docs/address.txt")
+			if code == 0 || out != "" || !strings.Contains(errOut, tt.wantErr) {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want address error before processing", code, out, errOut)
+			}
+			content, err := fs.ReadFile("/docs/address.txt")
+			if err != nil || string(content) != original {
+				t.Fatalf("content=%q err=%v, want unchanged file", content, err)
+			}
+		})
+	}
+}
+
 func TestSedSubstitutionReplacementNewlineInPlace(t *testing.T) {
 	fs := testFS()
 	fs.AddFile("/docs/escape.md", "a\n")
@@ -183,6 +291,7 @@ func TestSedPreservesSemicolonsInDelimitedValues(t *testing.T) {
 		{"address", "echo 'left;right' | sed -n '/left;right/p'", "left;right\n"},
 		{"pattern", "echo 'foo;bar' | sed 's/foo;bar/matched/'", "matched\n"},
 		{"escaped address delimiter", "echo 'path/with;semi' | sed -n '/path\\/with;semi/p'", "path/with;semi\n"},
+		{"replacement after address whitespace", "echo x | sed '1 s/x/a;b/'", "a;b\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -252,5 +361,85 @@ func TestSedAppendMultilineInPlace(t *testing.T) {
 	want := "# Hello World\nThis is a test file.\n* idea, with context (important); keep it\n* another idea\nLine 3\nLine 4\nLine 5\n"
 	if string(content) != want {
 		t.Fatalf("content = %q, want %q", content, want)
+	}
+}
+
+func TestSedAppendContinuations(t *testing.T) {
+	tests := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{"two lines", "1a\\\nx\\\ny", "l1\nx\ny\nl2\nl3\n"},
+		{"three lines", "2a\\\n  x; keep\\\ny\\\nz", "l1\nl2\n  x; keep\ny\nz\nl3\n"},
+		{"literal backslash before continuation", "1a\\\nx\\\\\\\ny", "l1\nx\\\ny\nl2\nl3\n"},
+		{"literal backslash at end", "1a\\\nx\\\\", "l1\nx\\\nl2\nl3\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := testFS()
+			fs.AddFile("/docs/append.txt", "l1\nl2\nl3\n")
+			out, errOut, code := execCmd(t, fs, "cat /docs/append.txt | sed '"+tt.expr+"'")
+			if code != 0 || errOut != "" || out != tt.want {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want %q", code, out, errOut, tt.want)
+			}
+			out, errOut, code = execCmd(t, fs, "sed -i '"+tt.expr+"' /docs/append.txt")
+			if code != 0 || out != "" || errOut != "" {
+				t.Fatalf("in-place: code=%d stdout=%q stderr=%q", code, out, errOut)
+			}
+			content, err := fs.ReadFile("/docs/append.txt")
+			if err != nil || string(content) != tt.want {
+				t.Fatalf("in-place content=%q err=%v, want %q", content, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestSedRejectsUnsupportedCommands(t *testing.T) {
+	tests := []struct {
+		name    string
+		expr    string
+		wantErr string
+	}{
+		{"change", `2c\CHANGED`, "unsupported command 'c'"},
+		{"insert", `1i\BEFORE`, "unsupported command 'i'"},
+		{"transliterate", `y/o/0/`, "unsupported command 'y'"},
+		{"quit", `1q`, "unsupported command 'q'"},
+		{"unknown letter", `zzz`, "unsupported command 'z'"},
+		{"after a supported command", `s/o/0/;q`, "unsupported command 'q'"},
+		{"missing command", `2`, "missing command"},
+		{"unknown s flag", `s/o/0/w`, "unknown option to 's': 'w'"},
+		{"numeric s flag", `s/o/0/2`, "unknown option to 's': '2'"},
+		{"flag after extra delimiter", `s/o/0/g/w`, "unknown option to 's': '/'"},
+		{"unterminated s", `s/o`, "unterminated 's' command"},
+		{"text after d", `dTYPO`, "extra characters after command 'd'"},
+		{"text after p", `1pq`, "extra characters after command 'p'"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out, errOut, code := execCmd(t, testFS(), "printf 'one\\ntwo\\n' | sed '"+tt.expr+"'")
+			if code == 0 || out != "" || !strings.Contains(errOut, tt.wantErr) {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want non-zero exit, no output, and %q", code, out, errOut, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestSedInPlaceUnsupportedCommandLeavesFileUntouched(t *testing.T) {
+	fs := testFS()
+	original, err := fs.ReadFile("/docs/readme.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, errOut, code := execCmd(t, fs, `sed -i '2c\CHANGED' /docs/readme.md`)
+	if code == 0 || out != "" || !strings.Contains(errOut, "sed: unsupported command 'c'") {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want named command error", code, out, errOut)
+	}
+	content, err := fs.ReadFile("/docs/readme.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != string(original) {
+		t.Fatalf("unsupported command modified file: got %q, want %q", content, original)
 	}
 }

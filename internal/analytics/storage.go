@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"go.opentelemetry.io/otel/trace"
 	_ "modernc.org/sqlite"
 )
 
@@ -40,12 +42,13 @@ type EventLog interface {
 	Close() error
 }
 type fileEventLog struct {
-	dir            string
-	opts           LogOptions
-	mu             sync.Mutex
-	closed         bool
-	activePathName string
-	active         *os.File
+	dir             string
+	opts            LogOptions
+	mu              sync.Mutex
+	closed          bool
+	activePathName  string
+	active          *os.File
+	retainUnshipped bool
 }
 
 type logCursor map[string]int64
@@ -53,6 +56,9 @@ type openLogSegment struct {
 	segment Segment
 	file    *os.File
 	offset  int64
+	// reader, when set, supplies the bytes from offset to Size instead of
+	// file, and closing the segment does not close file.
+	reader io.Reader
 }
 
 func OpenEventLog(dir string, opts LogOptions) (EventLog, error) {
@@ -94,7 +100,27 @@ func (l *fileEventLog) Append(ctx context.Context, e Event) error {
 		return errors.New("analytics event log closed")
 	}
 	active := l.activePath(e.Time)
-	if _, err := os.Stat(active + ".zst"); err == nil {
+	_, sealedErr := os.Stat(active + ".zst")
+	previouslyShipped := false
+	if _, err := os.Stat(active); errors.Is(err, os.ErrNotExist) {
+		// A retained checkpoint can outlive its segment. Never reuse that
+		// segment's name for late arrivals, even after a process restart.
+		b, err := os.ReadFile(filepath.Join(l.dir, "shipper.checkpoint"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			var shipped map[string]int64
+			if err := json.Unmarshal(b, &shipped); err != nil {
+				return err
+			}
+			base := filepath.Base(active)
+			_, raw := shipped[base]
+			_, compressed := shipped[base+".zst"]
+			previouslyShipped = raw || compressed
+		}
+	}
+	if sealedErr == nil || previouslyShipped {
 		// A late event must never recreate a sealed segment: a subsequent seal
 		// would otherwise replace the existing compressed file.
 		active = strings.TrimSuffix(active, ".jsonl") + "-late-" + NewID() + ".jsonl"
@@ -150,7 +176,7 @@ func (l *fileEventLog) Segments() []Segment {
 }
 func (l *fileEventLog) Scan(ctx context.Context, f EventFilter, fn func(Event) error) error {
 	l.mu.Lock()
-	segments, _, err := l.openSegmentsLocked(nil, 0)
+	segments, _, err := l.openSegmentsLocked(nil, -1, false)
 	l.mu.Unlock()
 	if err != nil {
 		return err
@@ -158,7 +184,50 @@ func (l *fileEventLog) Scan(ctx context.Context, f EventFilter, fn func(Event) e
 	return scanOpenSegments(ctx, segments, f, fn)
 }
 
-func (l *fileEventLog) openSegmentsLocked(cursor logCursor, limit int) ([]openLogSegment, bool, error) {
+// Snapshot pins the current segments and their sizes. Later appends, seals,
+// and new segments are outside the snapshot.
+func (l *fileEventLog) Snapshot(context.Context) (EventSnapshot, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.active != nil {
+		if err := l.active.Sync(); err != nil {
+			return nil, err
+		}
+	}
+	segments := l.Segments()
+	snapshot := &fileEventSnapshot{segments: make([]openLogSegment, 0, len(segments))}
+	for _, seg := range segments {
+		file, err := os.Open(seg.Path)
+		if err != nil {
+			closeOpenSegments(snapshot.segments)
+			return nil, err
+		}
+		snapshot.segments = append(snapshot.segments, openLogSegment{segment: seg, file: file})
+	}
+	return snapshot, nil
+}
+
+// fileEventSnapshot keeps segment files open, so a concurrent seal that
+// replaces a segment cannot change the bytes a later pass reads.
+type fileEventSnapshot struct{ segments []openLogSegment }
+
+func (s *fileEventSnapshot) Scan(ctx context.Context, f EventFilter, fn func(Event) error) error {
+	segments := make([]openLogSegment, len(s.segments))
+	for i, opened := range s.segments {
+		// Each pass reads through its own section reader at the pinned size.
+		segments[i] = openLogSegment{segment: opened.segment, reader: io.NewSectionReader(opened.file, 0, opened.segment.Size)}
+	}
+	return scanOpenSegments(ctx, segments, f, fn)
+}
+
+func (s *fileEventSnapshot) Close() error {
+	closeOpenSegments(s.segments)
+	return nil
+}
+
+// openSegmentsLocked opens at most limit unindexed segments; a negative limit
+// is unlimited. Newest-first scans also include tails of indexed segments.
+func (l *fileEventLog) openSegmentsLocked(cursor logCursor, limit int, newestFirst bool) ([]openLogSegment, bool, error) {
 	if l.active != nil {
 		if err := l.active.Sync(); err != nil {
 			return nil, false, err
@@ -166,7 +235,12 @@ func (l *fileEventLog) openSegmentsLocked(cursor logCursor, limit int) ([]openLo
 	}
 	var opened []openLogSegment
 	more := false
-	for _, seg := range l.Segments() {
+	budgeted := 0
+	segments := l.Segments()
+	if newestFirst {
+		slices.Reverse(segments)
+	}
+	for _, seg := range segments {
 		offset := int64(0)
 		if cursor != nil {
 			offset = cursor[seg.Path]
@@ -176,15 +250,24 @@ func (l *fileEventLog) openSegmentsLocked(cursor logCursor, limit int) ([]openLo
 					cursor[seg.Path] = seg.Size
 					continue
 				}
-				offset = 0
+				// Compressed offsets are either complete or unusable for seeking.
+				if offset < seg.Size {
+					offset = 0
+				}
 			}
 			if offset >= seg.Size {
 				continue
 			}
 		}
-		if limit > 0 && len(opened) >= limit {
+		// Newest-first scans always include new tails of indexed segments, so
+		// live appends cannot starve older history from the one-segment budget.
+		tail := newestFirst && offset > 0
+		if limit >= 0 && !tail && budgeted >= limit {
 			more = true
 			continue
+		}
+		if !tail {
+			budgeted++
 		}
 		file, err := os.Open(seg.Path)
 		if err != nil {
@@ -205,7 +288,9 @@ func (l *fileEventLog) openSegmentsLocked(cursor logCursor, limit int) ([]openLo
 
 func closeOpenSegments(segments []openLogSegment) {
 	for _, segment := range segments {
-		_ = segment.file.Close()
+		if segment.reader == nil {
+			_ = segment.file.Close()
+		}
 	}
 }
 
@@ -223,7 +308,10 @@ func scanOpenSegments(ctx context.Context, segments []openLogSegment, f EventFil
 			return err
 		}
 		seg := opened.segment
-		var reader io.Reader = io.LimitReader(opened.file, seg.Size-opened.offset)
+		reader := opened.reader
+		if reader == nil {
+			reader = io.LimitReader(opened.file, seg.Size-opened.offset)
+		}
 		var decoder *zstd.Decoder
 		if seg.Compressed {
 			var err error
@@ -278,8 +366,30 @@ func (l *fileEventLog) scanIncremental(ctx context.Context, cursor logCursor, fn
 // scanIncrementalBatch processes at most one snapshotted segment so callers
 // sharing the expensive-work lane can yield between retained-log units.
 func (l *fileEventLog) scanIncrementalBatch(ctx context.Context, cursor logCursor, fn func(Event) error) (bool, error) {
+	return l.scanBatch(ctx, cursor, fn, false)
+}
+
+// scanNewestBatch is scanIncrementalBatch for idempotent projections. It
+// processes the newest unindexed segment first so recent ranges become
+// available before older history.
+func (l *fileEventLog) scanNewestBatch(ctx context.Context, cursor logCursor, fn func(Event) error) (bool, error) {
+	return l.scanBatch(ctx, cursor, fn, true)
+}
+
+// scanTails indexes only appended bytes of already indexed segments. It lets a
+// covered range refresh without waiting for another older-history segment.
+func (l *fileEventLog) scanTails(ctx context.Context, cursor logCursor, fn func(Event) error) error {
+	_, err := l.scanSegments(ctx, cursor, fn, true, 0)
+	return err
+}
+
+func (l *fileEventLog) scanBatch(ctx context.Context, cursor logCursor, fn func(Event) error, newestFirst bool) (bool, error) {
+	return l.scanSegments(ctx, cursor, fn, newestFirst, 1)
+}
+
+func (l *fileEventLog) scanSegments(ctx context.Context, cursor logCursor, fn func(Event) error, newestFirst bool, limit int) (bool, error) {
 	l.mu.Lock()
-	segments, more, err := l.openSegmentsLocked(cursor, 1)
+	segments, more, err := l.openSegmentsLocked(cursor, limit, newestFirst)
 	l.mu.Unlock()
 	if err != nil {
 		return false, err
@@ -287,13 +397,37 @@ func (l *fileEventLog) scanIncrementalBatch(ctx context.Context, cursor logCurso
 	if len(segments) == 0 {
 		return false, nil
 	}
-	opened := segments[0]
-	if err := scanOpenSegments(ctx, []openLogSegment{opened}, EventFilter{}, fn); err != nil {
+	if err := scanOpenSegments(ctx, segments, EventFilter{}, fn); err != nil {
 		return false, err
 	}
-	cursor[opened.segment.Path] = opened.segment.Size
+	for _, opened := range segments {
+		cursor[opened.segment.Path] = opened.segment.Size
+	}
 	return more, nil
 }
+
+// coverage reports the time from which retained history is indexed. Events
+// are written to the segment for their rotation period, so history is covered
+// from the end of the newest unindexed segment's period.
+func (l *fileEventLog) coverage(cursor logCursor) (since time.Time, complete bool) {
+	segments := l.Segments()
+	for i := len(segments) - 1; i >= 0; i-- {
+		seg := segments[i]
+		// An uncompressed segment can grow after it was indexed; only bytes up
+		// to the recorded offset count as covered.
+		indexed := cursor[seg.Path] >= seg.Size
+		_, sealedAfterIndexing := cursor[strings.TrimSuffix(seg.Path, ".zst")]
+		if seg.Size > 0 && !indexed && !(seg.Compressed && sealedAfterIndexing) {
+			end, now := seg.Day.Add(l.opts.Rotate), time.Now().UTC()
+			if end.After(now) {
+				end = now
+			}
+			return end, false
+		}
+	}
+	return time.Time{}, true
+}
+
 func (l *fileEventLog) Seal(ctx context.Context, before time.Time) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -355,10 +489,33 @@ func (l *fileEventLog) Seal(ctx context.Context, before time.Time) error {
 		}
 	}
 	if l.opts.Retention > 0 {
+		// Retention must not outrun remote durability. Read the atomic durable
+		// checkpoint, not the shipper's possibly uncommitted in-memory offsets.
+		shipped := map[string]int64{}
+		if l.retainUnshipped {
+			b, err := os.ReadFile(filepath.Join(l.dir, "shipper.checkpoint"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if err == nil {
+				if err := json.Unmarshal(b, &shipped); err != nil {
+					return err
+				}
+			}
+		}
 		cutoff := time.Now().UTC().Add(-l.opts.Retention)
 		for _, seg := range l.Segments() {
-			if seg.Day.Before(cutoff) {
-				_ = os.Remove(seg.Path)
+			if !seg.Day.Before(cutoff) || l.retainUnshipped && shipped[filepath.Base(seg.Path)] != seg.Size {
+				continue
+			}
+			if l.active != nil && l.activePathName == seg.Path {
+				if err := l.active.Close(); err != nil {
+					return err
+				}
+				l.active, l.activePathName = nil, ""
+			}
+			if err := os.Remove(seg.Path); err != nil {
+				return err
 			}
 		}
 	}
@@ -441,7 +598,11 @@ func (r *Recorder) Start(ctx context.Context) {
 		}()
 	})
 }
-func (r *Recorder) Record(_ context.Context, e Event) {
+func (r *Recorder) Record(ctx context.Context, e Event) {
+	// Capture correlation before the event crosses the asynchronous queue.
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		e.TraceID, e.SpanID = sc.TraceID().String(), sc.SpanID().String()
+	}
 	if e.ID == "" {
 		e.ID = NewID()
 	}
@@ -510,7 +671,9 @@ func OpenSQLiteAggregationStore(path string) (*SQLiteAggregationStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)")
+	// Analytics transactions read before writing. Acquire the write lock at
+	// BEGIN so busy_timeout applies instead of failing a read-to-write upgrade.
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(10000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}
@@ -554,6 +717,11 @@ path TEXT NOT NULL, PRIMARY KEY(key,path)
 CREATE TABLE IF NOT EXISTS dashboard_views (
 key TEXT PRIMARY KEY, value BLOB, computed_at INTEGER NOT NULL, error TEXT NOT NULL DEFAULT ''
 );
+DROP TABLE IF EXISTS dashboard_usage_days;
+CREATE TABLE IF NOT EXISTS dashboard_days (
+key TEXT NOT NULL, day INTEGER NOT NULL, value BLOB NOT NULL, valid_rowid INTEGER NOT NULL,
+PRIMARY KEY(key,day)
+);
 CREATE TABLE IF NOT EXISTS analytics_events (
 id TEXT PRIMARY KEY, time_ns INTEGER NOT NULL, type TEXT NOT NULL, principal TEXT NOT NULL, value BLOB NOT NULL
 );
@@ -584,11 +752,22 @@ CREATE INDEX IF NOT EXISTS analytics_events_time ON analytics_events(time_ns);`)
 	}
 	_, alterErr := tx.Exec(`ALTER TABLE facts_scan_state ADD COLUMN completed_scope_hash TEXT NOT NULL DEFAULT ''`)
 	if alterErr == nil {
-		// Only a completed legacy scan proves compatible ownership. Backfill
+		// Only a completed legacy scan proves a compatible scope. Backfill
 		// once, atomically with adding the column, never on later opens.
 		_, err = tx.Exec(`UPDATE facts_scan_state SET completed_scope_hash=scope_hash WHERE state='ready'`)
 	} else if !strings.Contains(alterErr.Error(), "duplicate column") {
 		err = alterErr
+	}
+	if err == nil {
+		// Version 2 separates line reads from search hits and excludes hits
+		// from read timestamps and coverage. Old partials cannot recover that
+		// distinction. Rebuild only derived views; retain events and facts.
+		var version int
+		err = tx.QueryRow(`PRAGMA user_version`).Scan(&version)
+		if err == nil && version < 2 {
+			_, err = tx.Exec(`DELETE FROM dashboard_days; DELETE FROM dashboard_views;
+DELETE FROM materializations; PRAGMA user_version=2;`)
+		}
 	}
 	if err != nil {
 		_ = tx.Rollback()
@@ -604,13 +783,15 @@ CREATE INDEX IF NOT EXISTS analytics_events_time ON analytics_events(time_ns);`)
 func paramsKey(name string, p Params) string {
 	// Absolute endpoints make a periodic moving window unique forever. Key the
 	// cache by its stable shape instead: whole-second duration, limit and Extra
-	// (encoding/json sorts string map keys).
+	// (encoding/json sorts string map keys). Version the materialization so
+	// file-backed stores also stop serving pre-read/hit-separation results.
 	duration := p.Until.Sub(p.Since).Round(time.Second)
 	stable := struct {
+		Version  int               `json:"version"`
 		Duration int64             `json:"duration_seconds"`
 		Limit    int               `json:"limit"`
 		Extra    map[string]string `json:"extra,omitempty"`
-	}{int64(duration / time.Second), p.Limit, p.Extra}
+	}{2, int64(duration / time.Second), p.Limit, p.Extra}
 	b, _ := json.Marshal(stable)
 	var sum uint64 = 1469598103934665603
 	for _, v := range b {

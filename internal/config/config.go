@@ -7,7 +7,11 @@ import (
 	"log/slog"
 	"math"
 	"mime"
+	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +29,7 @@ type Config struct {
 	Debug           bool
 	Experimental    []string
 	Analytics       AnalyticsConfig
+	Tracing         TracingConfig
 	Port            int
 	MetricsPort     int
 	HostKeyPath     string
@@ -42,6 +47,10 @@ type Config struct {
 	DataDir         string
 	HTTPPort        int
 	ExternalSSHPort int // advertised SSH port (for X-SSH-Port header behind a LB)
+	// ExternalURL is the externally advertised HTTP origin used in generated
+	// links; its host is also the advertised SSH host. Empty derives both from
+	// passkeys.rp_origins or the local listeners (see HTTPBaseURL).
+	ExternalURL string
 	// MCPEnabled controls whether the always-on MCP-over-HTTP endpoint runs.
 	// Default true. The endpoint is mounted at MCPPath on the HTTP server.
 	MCPEnabled bool
@@ -102,10 +111,37 @@ type Config struct {
 	// hence openlore.yml.
 	OIDCIssuers []OIDCIssuer
 
+	// ConfigFile is the openlore.yml WithConfigFile read, or empty when the
+	// server runs on defaults or an embedded config.
+	ConfigFile string
+
 	configFileLoaded bool
-	configFilePath   string
 	embeddedLoaded   bool
 	warnings         []string
+}
+
+// TracingConfig configures the executable's OTLP/HTTP trace exporter. Nil
+// Enabled infers opt-in from an endpoint; explicit false disables export.
+type TracingConfig struct {
+	Enabled            *bool             `yaml:"enabled"`
+	Endpoint           string            `yaml:"endpoint"`
+	ServiceName        string            `yaml:"service_name"`
+	SampleRatio        *float64          `yaml:"sample_ratio"`
+	Headers            map[string]string `yaml:"headers"`
+	ResourceAttributes map[string]string `yaml:"resource_attributes"`
+}
+
+func (t TracingConfig) Validate() error {
+	if t.Endpoint != "" {
+		u, err := url.Parse(t.Endpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("tracing.endpoint must be an http or https URL without credentials, query or fragment")
+		}
+	}
+	if t.SampleRatio != nil && (math.IsNaN(*t.SampleRatio) || *t.SampleRatio < 0 || *t.SampleRatio > 1) {
+		return errors.New("tracing.sample_ratio must be between 0 and 1")
+	}
+	return nil
 }
 
 type AnalyticsConfig struct {
@@ -168,12 +204,75 @@ func (c Config) ExperimentalEnabled(feature string) bool {
 func (c Config) Source() string {
 	switch {
 	case c.configFileLoaded:
-		return "loaded " + c.configFilePath
+		return "loaded " + c.ConfigFile
 	case c.embeddedLoaded:
 		return "using embedded openlore.yml"
 	default:
 		return "defaults"
 	}
+}
+
+// LocalHTTPURL is the HTTP origin of this process's own listener.
+func (c Config) LocalHTTPURL() string {
+	scheme, defaultPort := "http", 80
+	if c.TLSCert != "" && c.TLSKey != "" {
+		scheme, defaultPort = "https", 443
+	}
+	if c.HTTPPort == defaultPort {
+		return scheme + "://localhost"
+	}
+	return fmt.Sprintf("%s://localhost:%d", scheme, c.HTTPPort)
+}
+
+// HTTPBaseURL is the externally advertised HTTP origin used in generated
+// links: external_url when set, otherwise the first passkeys.rp_origins entry
+// (the origin browsers already use), otherwise the local listener.
+func (c Config) HTTPBaseURL() string {
+	switch {
+	case c.ExternalURL != "":
+		return strings.TrimRight(c.ExternalURL, "/")
+	case len(c.Passkeys.RPOrigins) > 0:
+		return strings.TrimRight(c.Passkeys.RPOrigins[0], "/")
+	default:
+		return c.LocalHTTPURL()
+	}
+}
+
+// AdvertisedHost is the host clients are told to connect to, over both HTTP
+// and SSH: the host of HTTPBaseURL.
+func (c Config) AdvertisedHost() string {
+	if u, err := url.Parse(c.HTTPBaseURL()); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return "localhost"
+}
+
+// AdvertisedSSHPort is the SSH port clients are told to connect to:
+// external_ssh_port when a load balancer remaps it, otherwise port.
+func (c Config) AdvertisedSSHPort() int {
+	if c.ExternalSSHPort != 0 {
+		return c.ExternalSSHPort
+	}
+	return c.Port
+}
+
+// SSHTarget returns the ssh arguments that reach the advertised server, such
+// as "-p 2222 localhost", or just the host when the port is 22.
+func (c Config) SSHTarget() string {
+	return sshTarget(c.AdvertisedHost(), c.AdvertisedSSHPort())
+}
+
+// LocalSSHTarget returns the ssh arguments that reach this process's own
+// listener.
+func (c Config) LocalSSHTarget() string {
+	return sshTarget("localhost", c.Port)
+}
+
+func sshTarget(host string, port int) string {
+	if port == 22 {
+		return host
+	}
+	return fmt.Sprintf("-p %d %s", port, host)
 }
 
 type RulesConfig struct {
@@ -403,10 +502,11 @@ type JWKSSpec struct {
 
 // DocsetSpec defines a named set of path mappings.
 type DocsetSpec struct {
-	Paths  []PathMapping             `json:"paths"`
-	Access DocsetAccess              `json:"access,omitempty"`
-	Rules  map[string]rules.RuleSpec `json:"rules,omitempty"`
-	Config *DirConfigPermission      `json:"config,omitempty"`
+	Paths      []PathMapping             `json:"paths"`
+	Projection *ProjectionSpec           `json:"projection,omitempty"`
+	Access     DocsetAccess              `json:"access,omitempty"`
+	Rules      map[string]rules.RuleSpec `json:"rules,omitempty"`
+	Config     *DirConfigPermission      `json:"config,omitempty"`
 	// AgentSkills is ignored. Collections are selected dynamically by xattr.
 	AgentSkills bool `json:"-"`
 	// Aliases are alternate display roots for the first path. They expose the
@@ -573,8 +673,9 @@ type fileConfig struct {
 	Debug               bool                   `yaml:"debug"`
 	Experimental        []string               `yaml:"experimental"`
 	Analytics           analyticsYAML          `yaml:"analytics"`
-	Port                int                    `yaml:"port"`
-	MetricsPort         int                    `yaml:"metrics_port"`
+	Tracing             TracingConfig          `yaml:"tracing"`
+	Port                *int                   `yaml:"port"`
+	MetricsPort         *int                   `yaml:"metrics_port"`
 	HostKeyPath         string                 `yaml:"host_key_path"`
 	MOTD                string                 `yaml:"motd"`
 	MOTDFile            string                 `yaml:"motd_file"`
@@ -582,8 +683,9 @@ type fileConfig struct {
 	SkillsDir           string                 `yaml:"skills_dir"`
 	WritableDir         string                 `yaml:"writable_dir"`
 	DataDir             string                 `yaml:"data_dir"`
-	HTTPPort            int                    `yaml:"http_port"`
+	HTTPPort            *int                   `yaml:"http_port"`
 	ExternalSSHPort     int                    `yaml:"external_ssh_port"`
+	ExternalURL         string                 `yaml:"external_url"`
 	MCP                 *mcpYAML               `yaml:"mcp"`
 	API                 *apiYAML               `yaml:"api"`
 	TLSCert             string                 `yaml:"tls_cert"`
@@ -597,7 +699,7 @@ type fileConfig struct {
 	Shellexec           *ShellexecConfig       `yaml:"shellexec"`
 	Readonly            *bool                  `yaml:"readonly"`
 	WriteConflictPolicy string                 `yaml:"write_conflict_policy"`
-	MaxJobs             int                    `yaml:"max_jobs"`
+	MaxJobs             *int                   `yaml:"max_jobs"`
 	Rules               rulesYAML              `yaml:"rules"`
 	// Tokens + OIDCIssuers are server infrastructure (bearer-token issuance for
 	// the MCP + HTTP API), hence configured here rather than in lore.json.
@@ -614,12 +716,15 @@ type analyticsYAML struct {
 	Ship     struct{ Interval, Remote string }            `yaml:"ship"`
 	Pipeline struct {
 		Enabled *bool `yaml:"enabled"`
-		Buffer  int   `yaml:"buffer"`
+		Buffer  *int  `yaml:"buffer"`
 	} `yaml:"pipeline"`
-	ShutdownTimeout string                                  `yaml:"shutdown_timeout"`
-	Aggregations    struct{ RefreshInterval, Store string } `yaml:"aggregations"`
-	Index           struct {
-		Workers int `yaml:"workers"`
+	ShutdownTimeout string `yaml:"shutdown_timeout"`
+	Aggregations    struct {
+		RefreshInterval string `yaml:"refresh_interval"`
+		Store           string `yaml:"store"`
+	} `yaml:"aggregations"`
+	Index struct {
+		Workers *int `yaml:"workers"`
 	} `yaml:"index"`
 	History struct {
 		Blobs     *bool  `yaml:"blobs"`
@@ -654,8 +759,8 @@ func applyAnalyticsConfig(cfg *Config, in analyticsYAML) error {
 		cfg.Analytics.Dir = in.Dir
 	}
 	cfg.Analytics.Pipeline.Enabled = in.Pipeline.Enabled
-	if in.Pipeline.Buffer > 0 {
-		cfg.Analytics.Pipeline.Buffer = in.Pipeline.Buffer
+	if err := applyPositiveInt("analytics.pipeline.buffer", in.Pipeline.Buffer, &cfg.Analytics.Pipeline.Buffer); err != nil {
+		return err
 	}
 	cfg.Analytics.History.Blobs = in.History.Blobs
 	if in.Log.Compress != "" {
@@ -667,8 +772,8 @@ func applyAnalyticsConfig(cfg *Config, in analyticsYAML) error {
 	if in.Aggregations.Store != "" {
 		cfg.Analytics.Aggregations.Store = in.Aggregations.Store
 	}
-	if in.Index.Workers > 0 {
-		cfg.Analytics.Index.Workers = in.Index.Workers
+	if err := applyPositiveInt("analytics.index.workers", in.Index.Workers, &cfg.Analytics.Index.Workers); err != nil {
+		return err
 	}
 	if in.Export.Prometheus != nil {
 		cfg.Analytics.Export.Prometheus = *in.Export.Prometheus
@@ -785,10 +890,9 @@ func New(opts ...Option) (Config, error) {
 		Analytics:           AnalyticsConfig{Dir: "analytics", Log: AnalyticsLogConfig{Rotate: 24 * time.Hour, Compress: "zstd"}, Ship: AnalyticsShipConfig{Interval: 30 * time.Second, Remote: "none"}, Pipeline: AnalyticsPipelineConfig{Buffer: 1024}, ShutdownTimeout: 10 * time.Second, Aggregations: AnalyticsAggregationConfig{RefreshInterval: 5 * time.Minute, Store: "sqlite"}, Index: AnalyticsIndexConfig{Workers: 2}, Export: AnalyticsExportConfig{Prometheus: true}},
 		Plugins:             PluginsConfig{Skills: SkillsPluginConfig{RemoteCheckTTL: 60 * time.Second, RemoteTimeout: 3 * time.Second, RemoteMaxBytes: 10 * 1024 * 1024}},
 		Passkeys: PasskeysConfig{
+			// RPID and RPOrigins default to the effective HTTP address; see below.
 			Enabled:      true,
-			RPID:         "localhost",
 			RPName:       "OpenLore",
-			RPOrigins:    []string{"http://localhost:8080"},
 			LorePath:     "/lore",
 			PasskeysFile: "./config/passkeys.json",
 			SessionTTL:   "24h",
@@ -815,6 +919,45 @@ func New(opts ...Option) (Config, error) {
 	}
 	if value := os.Getenv("OPENLORE_EXPERIMENTAL"); value != "" {
 		cfg.Experimental = append(cfg.Experimental, strings.Split(value, ",")...)
+	}
+	if err := cfg.Tracing.Validate(); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return Config{}, fmt.Errorf("port must be between 1 and 65535 (SSH cannot be disabled), got %d", cfg.Port)
+	}
+	for _, p := range []struct {
+		name string
+		port int
+	}{{"metrics_port", cfg.MetricsPort}, {"http_port", cfg.HTTPPort}} {
+		if p.port < 0 || p.port > 65535 {
+			return Config{}, fmt.Errorf("%s must be between 0 (disabled) and 65535, got %d", p.name, p.port)
+		}
+	}
+
+	if cfg.ExternalURL != "" {
+		u, err := url.Parse(cfg.ExternalURL)
+		// Server routes are appended to it, so it must be a bare origin.
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil || u.Opaque != "" {
+			return Config{}, fmt.Errorf("external_url %q must be an http or https origin such as https://docs.example.com", cfg.ExternalURL)
+		}
+	}
+	// Passkey ceremonies run against the advertised HTTP address, so derive
+	// unset relying-party settings from it rather than from fixed defaults.
+	if len(cfg.Passkeys.RPOrigins) == 0 {
+		cfg.Passkeys.RPOrigins = []string{cfg.HTTPBaseURL()}
+	}
+	if cfg.Passkeys.RPID == "" {
+		cfg.Passkeys.RPID = cfg.AdvertisedHost()
+	}
+	// Generated passkey links open at the advertised address, which WebAuthn
+	// rejects unless it is an allowed origin.
+	if cfg.Passkeys.Enabled && !slices.ContainsFunc(cfg.Passkeys.RPOrigins, func(origin string) bool {
+		return strings.TrimRight(origin, "/") == cfg.HTTPBaseURL()
+	}) {
+		return Config{}, fmt.Errorf("external_url %q must be listed in passkeys.rp_origins when passkeys are enabled", cfg.ExternalURL)
 	}
 
 	if (cfg.MCPEnabled || cfg.APIEnabled) && cfg.MCPRequireAuth != nil && *cfg.MCPRequireAuth && cfg.Tokens == nil {
@@ -845,8 +988,12 @@ func WithConfigFile(path string) Option {
 		cfg.warnings = append(cfg.warnings, warnings...)
 
 		cfg.configFileLoaded = true
-		cfg.configFilePath = path
+		cfg.ConfigFile = path
+		if err := validateHomeSources(filepath.Dir(path)); err != nil {
+			return err
+		}
 		cfg.Experimental = append([]string(nil), fc.Experimental...)
+		cfg.Tracing = fc.Tracing
 		if err := applyAnalyticsConfig(cfg, fc.Analytics); err != nil {
 			return err
 		}
@@ -864,11 +1011,11 @@ func WithConfigFile(path string) Option {
 			cfg.ConfigVersion = fc.ConfigVersion
 		}
 		cfg.Debug = fc.Debug
-		if fc.Port != 0 {
-			cfg.Port = fc.Port
+		if fc.Port != nil {
+			cfg.Port = *fc.Port // range-checked in New
 		}
-		if fc.MetricsPort != 0 {
-			cfg.MetricsPort = fc.MetricsPort
+		if fc.MetricsPort != nil {
+			cfg.MetricsPort = *fc.MetricsPort
 		}
 		if fc.HostKeyPath != "" {
 			cfg.HostKeyPath = fc.HostKeyPath
@@ -894,11 +1041,14 @@ func WithConfigFile(path string) Option {
 		if fc.DataDir != "" {
 			cfg.DataDir = fc.DataDir
 		}
-		if fc.HTTPPort != 0 {
-			cfg.HTTPPort = fc.HTTPPort
+		if fc.HTTPPort != nil {
+			cfg.HTTPPort = *fc.HTTPPort
 		}
 		if fc.ExternalSSHPort != 0 {
 			cfg.ExternalSSHPort = fc.ExternalSSHPort
+		}
+		if fc.ExternalURL != "" {
+			cfg.ExternalURL = fc.ExternalURL
 		}
 		if fc.TLSCert != "" {
 			cfg.TLSCert = fc.TLSCert
@@ -940,8 +1090,8 @@ func WithConfigFile(path string) Option {
 			}
 			cfg.WriteConflictPolicy = p
 		}
-		if fc.MaxJobs > 0 {
-			cfg.MaxJobs = fc.MaxJobs
+		if err := applyPositiveInt("max_jobs", fc.MaxJobs, &cfg.MaxJobs); err != nil {
+			return err
 		}
 		if err := applySkillsConfig(cfg, fc.Plugins.Skills); err != nil {
 			return err
@@ -985,6 +1135,7 @@ func WithEmbeddedConfig(data []byte, motdFallback string) Option {
 			cfg.warnings = append(cfg.warnings, warnings...)
 			cfg.embeddedLoaded = true
 			cfg.Experimental = append([]string(nil), fc.Experimental...)
+			cfg.Tracing = fc.Tracing
 			if err := applyAnalyticsConfig(cfg, fc.Analytics); err != nil {
 				return err
 			}
@@ -993,11 +1144,11 @@ func WithEmbeddedConfig(data []byte, motdFallback string) Option {
 				cfg.ConfigVersion = fc.ConfigVersion
 			}
 			cfg.Debug = fc.Debug
-			if fc.Port != 0 {
-				cfg.Port = fc.Port
+			if fc.Port != nil {
+				cfg.Port = *fc.Port // range-checked in New
 			}
-			if fc.MetricsPort != 0 {
-				cfg.MetricsPort = fc.MetricsPort
+			if fc.MetricsPort != nil {
+				cfg.MetricsPort = *fc.MetricsPort
 			}
 			if fc.HostKeyPath != "" {
 				cfg.HostKeyPath = fc.HostKeyPath
@@ -1023,11 +1174,14 @@ func WithEmbeddedConfig(data []byte, motdFallback string) Option {
 			if fc.DataDir != "" {
 				cfg.DataDir = fc.DataDir
 			}
-			if fc.HTTPPort != 0 {
-				cfg.HTTPPort = fc.HTTPPort
+			if fc.HTTPPort != nil {
+				cfg.HTTPPort = *fc.HTTPPort
 			}
 			if fc.ExternalSSHPort != 0 {
 				cfg.ExternalSSHPort = fc.ExternalSSHPort
+			}
+			if fc.ExternalURL != "" {
+				cfg.ExternalURL = fc.ExternalURL
 			}
 			if fc.TLSCert != "" {
 				cfg.TLSCert = fc.TLSCert
@@ -1072,8 +1226,8 @@ func WithEmbeddedConfig(data []byte, motdFallback string) Option {
 				}
 				cfg.WriteConflictPolicy = p
 			}
-			if fc.MaxJobs > 0 {
-				cfg.MaxJobs = fc.MaxJobs
+			if err := applyPositiveInt("max_jobs", fc.MaxJobs, &cfg.MaxJobs); err != nil {
+				return err
 			}
 			applyPasskeysConfig(cfg, fc.Passkeys)
 			applyMCPConfig(cfg, fc.MCP)
@@ -1109,6 +1263,20 @@ func decodeFileConfig(data []byte) (fileConfig, []string, error) {
 		return fileConfig{}, nil, err
 	}
 	return fc, append([]string(nil), typeErr.Errors...), nil
+}
+
+// applyPositiveInt copies an optional integer setting into target. Omitted
+// (nil) keeps the default; an explicit zero or negative value is rejected
+// rather than silently replaced by the default.
+func applyPositiveInt(key string, value *int, target *int) error {
+	if value == nil {
+		return nil
+	}
+	if *value <= 0 {
+		return fmt.Errorf("%s must be a positive integer, got %d (omit the key to use the default %d)", key, *value, *target)
+	}
+	*target = *value
+	return nil
 }
 
 // WithPort sets the SSH server port.
@@ -1555,6 +1723,34 @@ func ValidateAuthConfig(auth *AuthConfig) error {
 		}
 	}
 	for docset, ds := range auth.Docsets {
+		if ds.Projection != nil {
+			p := ds.Projection
+			parts := strings.Split(p.Store, "/")
+			if docset == "" || strings.ContainsAny(docset, "/\\") || !validProjectionPath(p.Store) || len(parts) < 2 || (parts[0] != "openlore" && len(parts) < 3) || (parts[0] == "git" && len(parts) < 4) || (parts[0] != "claude" && parts[0] != "git" && parts[0] != "folder" && parts[0] != "openlore") || (p.Subpath != "" && !validProjectionPath(p.Subpath)) {
+				return fmt.Errorf("docset %q has invalid projection store/subpath", docset)
+			}
+			// A projection has no backing source directory: it mounts at a
+			// single display path, /<docset> unless one path says otherwise.
+			mount := "/" + docset
+			if len(ds.Paths) > 0 {
+				if len(ds.Paths) != 1 || ds.Paths[0].Display != "" && ds.Paths[0].Display != ds.Paths[0].Source {
+					return fmt.Errorf("projection %q must declare one path", docset)
+				}
+				mount = ds.Paths[0].Source
+				if !strings.HasPrefix(mount, "/") || mount == "/" || path.Clean(mount) != mount {
+					return fmt.Errorf("projection %q path %q must be an absolute, normalized path below /", docset, mount)
+				}
+			}
+			for _, pattern := range append(append([]string{}, p.Include...), p.Exclude...) {
+				if _, err := path.Match(pattern, ""); err != nil {
+					return fmt.Errorf("projection %q invalid glob %q", docset, pattern)
+				}
+			}
+			ds.Paths = []PathMapping{{Source: mount, Display: mount}}
+			readonly := true
+			ds.Readonly = &readonly
+			auth.Docsets[docset] = ds
+		}
 		if ds.Config != nil {
 			if err := validateNames(fmt.Sprintf("docset %q config.edit roles", docset), ds.Config.Edit); err != nil {
 				return err

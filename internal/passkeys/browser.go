@@ -2,6 +2,7 @@ package passkeys
 
 import (
 	"bytes"
+	"embed"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -73,7 +74,7 @@ func (p *Passkeys) LoreBrowserHandler(fsForIdentity func(identity string) vfs.Fi
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if servePWAAsset(w, r, lorePath) {
+		if ServePWAAsset(w, r, lorePath) {
 			return
 		}
 
@@ -307,28 +308,52 @@ func (p *Passkeys) renderDir(w http.ResponseWriter, fsys vfs.FileSystem, lorePat
 	w.Write([]byte(b.String()))
 }
 
+// PNGs are rasterized from the SVGs for Home Screen support on older browsers.
+//
+//go:embed app-icon.svg apple-touch-icon.svg apple-touch-icon.png app-icon-192.png app-icon-512.png
+var appIcons embed.FS
+
 func pwaHead(lorePath string) string {
-	manifestURL := html.EscapeString(lorePath + "/manifest.webmanifest")
-	iconURL := html.EscapeString(lorePath + "/app-icon.svg")
 	serviceWorkerURL, _ := json.Marshal(lorePath + "/service-worker.js")
-	return fmt.Sprintf(`<link rel="manifest" href="%s"><link rel="apple-touch-icon" href="%s"><meta name="theme-color" content="#1d1a23"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="OpenLore"><script>if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register(%s))</script>`, manifestURL, iconURL, serviceWorkerURL)
+	return PWAHead(lorePath) + fmt.Sprintf(`<script>if('serviceWorker'in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register(%s))</script>`, serviceWorkerURL)
 }
 
-func servePWAAsset(w http.ResponseWriter, r *http.Request, lorePath string) bool {
+// PWAHead supplies shared install metadata without inline scripts, so the
+// dashboard can use it under its strict Content-Security-Policy.
+func PWAHead(lorePath string) string {
+	manifestURL := html.EscapeString(lorePath + "/manifest.webmanifest")
+	iconURL := html.EscapeString(lorePath + "/apple-touch-icon.png")
+	return fmt.Sprintf(`<link rel="manifest" href="%s"><link rel="apple-touch-icon" href="%s" sizes="180x180"><meta name="theme-color" content="#1d1a23"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="OpenLore">`, manifestURL, iconURL)
+}
+
+// ServePWAAsset serves public install assets and reports whether it handled the request.
+func ServePWAAsset(w http.ResponseWriter, r *http.Request, lorePath string) bool {
 	switch r.URL.Path {
 	case lorePath + "/manifest.webmanifest":
 		w.Header().Set("Content-Type", "application/manifest+json")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
 		json.NewEncoder(w).Encode(map[string]any{
-			"name":             "OpenLore",
-			"short_name":       "OpenLore",
-			"description":      "Browse your OpenLore knowledge filesystem.",
-			"start_url":        lorePath + "/",
-			"scope":            lorePath + "/",
+			"name":        "OpenLore",
+			"short_name":  "OpenLore",
+			"description": "Browse your OpenLore knowledge filesystem.",
+			"start_url":   lorePath + "/",
+			// Files live under lorePath, but dashboard views and sign-in use
+			// sibling paths. Keep them all inside the installed app.
+			"scope":            "/",
 			"display":          "standalone",
 			"background_color": "#1d1a23",
 			"theme_color":      "#1d1a23",
 			"icons": []map[string]string{{
+				"src":     lorePath + "/app-icon-192.png",
+				"sizes":   "192x192",
+				"type":    "image/png",
+				"purpose": "any maskable",
+			}, {
+				"src":     lorePath + "/app-icon-512.png",
+				"sizes":   "512x512",
+				"type":    "image/png",
+				"purpose": "any maskable",
+			}, {
 				"src":     lorePath + "/app-icon.svg",
 				"sizes":   "any",
 				"type":    "image/svg+xml",
@@ -341,10 +366,13 @@ func servePWAAsset(w http.ResponseWriter, r *http.Request, lorePath string) bool
 		w.Header().Set("Cache-Control", "no-cache")
 		fmt.Fprint(w, `self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));`)
 		return true
-	case lorePath + "/app-icon.svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
+	case lorePath + "/app-icon.svg", lorePath + "/apple-touch-icon.svg",
+		lorePath + "/apple-touch-icon.png", lorePath + "/app-icon-192.png", lorePath + "/app-icon-512.png":
+		// Keep the gradient full-bleed; the platform applies its own icon mask.
+		icon, _ := appIcons.ReadFile(path.Base(r.URL.Path))
+		w.Header().Set("Content-Type", mime.TypeByExtension(path.Ext(r.URL.Path)))
 		w.Header().Set("Cache-Control", "public, max-age=86400")
-		fmt.Fprint(w, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#1d1a23"/><path d="M145 104h222v304H145z" fill="#fffdf8"/><path d="M181 164h150M181 218h150M181 272h112M181 326h132" stroke="#1d1a23" stroke-width="24" stroke-linecap="round"/><path d="M122 81h222v304" fill="none" stroke="#ff8a50" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/></svg>`)
+		w.Write(icon)
 		return true
 	default:
 		return false

@@ -5,14 +5,14 @@
 - `cat` — Display file contents
 - `head` / `tail` — First/last N lines
 - `tree` — Directory tree visualization
-- `find` — Find files by name or type
+- `find` — Find files by name (`-name`, `-iname`), full path (`-path`, `-ipath`), type (`-type`), or depth (`-maxdepth`, `-mindepth`); use `find --help`
 - `stat` — File metadata
 - `wc` — Count lines, words, bytes
 - `du` — File space usage
 - `diff` — Compare two files
 
 ## Search
-- `grep` — Search for patterns (supports -r, -i, -n, -v, -c, -l, -o)
+- `grep` — Search for patterns (`-E`, `-F`, `-i`, `-n`, `-r`, `-R`, `-o`, `-h`, `-c`, `-v`, `-l`); use `-E 'a|b'` for multiple patterns
 
 ## Text Processing
 - `sort`, `uniq`, `cut`, `sed`, `awk`, `tr`

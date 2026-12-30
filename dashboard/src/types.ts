@@ -1,11 +1,36 @@
-export type Session = { identity: string; lore_path: string; access: boolean };
+export type Session = {
+  identity: string;
+  lore_path: string;
+  access: boolean;
+  sources?: boolean;
+};
+export type SourceSnapshot = {
+  snapshot: string;
+  time: string;
+  parent?: string;
+  deleted: number;
+  meta?: Record<string, string>;
+  files: Record<string, { sha256: string; size: number; mode: number }>;
+};
+export type Source = {
+  store: string;
+  owner: string;
+  projections: string[];
+  latest: SourceSnapshot;
+};
 export type TreeEntry = {
   path: string;
   name: string;
   directory: boolean;
+  icon?: string;
   bytes: number;
 };
 export type TreeResponse = { path: string; entries: TreeEntry[] };
+export type FilesResponse = {
+  path: string;
+  entries: { path: string; name: string }[];
+  truncated: boolean;
+};
 export type ContextNode = {
   path: string;
   name: string;
@@ -18,21 +43,20 @@ export type ContextNode = {
   analytics?: AnalyticsStatus;
 };
 export type AnalyticsStatus = {
-  state:
-    | "ready"
-    | "cold"
-    | "updating"
-    | "stale"
-    | "disabled"
-    | "failed"
-    | "unavailable";
+  state: "ready" | "cold" | "updating" | "disabled" | "failed" | "unavailable";
   computed_at?: string;
   updating: boolean;
   complete: boolean;
   coverage?: string;
   error?: string;
   warning?: string;
-  progress?: { phase: "content" | "history"; processed: number; unit: string };
+  retry_at?: string;
+  progress?: {
+    phase: "content" | "history";
+    processed: number;
+    unit: string;
+    since?: string;
+  };
 };
 export type Facts = Pick<
   ContextNode,
@@ -100,6 +124,70 @@ export type Access = {
   }[];
   folder_rules: { origin: string; scope: string; rules: object }[];
   notes: string[];
+};
+export type RuleSpec = {
+  /** Null when the rule omits `match`. */
+  match: string[] | null;
+  exclude?: string[];
+  use: string;
+  with?: Record<string, unknown>;
+  enforce?: boolean;
+  default?: boolean;
+};
+export type SetupDocset = {
+  name: string;
+  roots: string[];
+  aliases: string[];
+  grants: string[];
+  writable: boolean;
+  readonly: boolean;
+  home: boolean;
+  inbox?: string;
+  agent_skills: boolean;
+  okf: boolean;
+  config_files: string[];
+  roles?: { role: string; grant: string; denied: boolean }[];
+  rules?: Record<string, RuleSpec>;
+  config_edit?: string[];
+};
+export type ConfigFile = {
+  path: string;
+  /** lore.json, openlore.yml, or a folder's .lore/config.yaml. */
+  kind: "auth" | "server" | "folder";
+  scope: string;
+  docset?: string;
+};
+export type Setup = {
+  identity: string;
+  roles: string[];
+  home?: string;
+  access: boolean;
+  config_edit: boolean;
+  server: {
+    ssh: string;
+    http_url: string;
+    mcp_url?: string;
+    lore_path: string;
+    readonly: boolean;
+    skills: boolean;
+    analytics: boolean;
+    history: boolean;
+  };
+  docsets: SetupDocset[];
+  config_files: ConfigFile[];
+  truncated: boolean;
+  rules?: Record<string, RuleSpec>;
+  notes: string[];
+};
+export type AnalyticsProcessingStatus = {
+  activity: {
+    state: "ready" | "updating" | "failed" | "disabled" | "unavailable";
+    complete: boolean;
+    processed_since?: string;
+    latest_event?: string;
+    events_processed: number;
+    error?: string;
+  };
 };
 export type AnalyticsTab =
   "overview" | "knowledge" | "usage" | "gaps" | "commands" | "access";

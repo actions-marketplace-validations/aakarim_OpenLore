@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { vi } from "vitest";
 import { api } from "./api";
@@ -31,6 +37,7 @@ const readerProps = {
   onMode: vi.fn(),
   onFile: vi.fn(),
   onAnalytics: vi.fn(),
+  onCopy: vi.fn(),
   ratio: 6,
   contextWindow: 12,
   scrollPosition: 0,
@@ -45,6 +52,91 @@ test("renders plaintext preview and estimates FileInfo from characters and ratio
   expect(screen.getByText("3")).toBeVisible();
   expect(screen.getByText("25.00%")).toBeVisible();
   expect(screen.queryByText("999")).not.toBeInTheDocument();
+});
+
+test.each(["preview", "source"] as const)(
+  "refresh replaces stale file content in %s mode",
+  async (mode) => {
+    vi.spyOn(api, "file")
+      .mockResolvedValueOnce(baseFile)
+      .mockResolvedValueOnce({
+        ...baseFile,
+        source: "Updated knowledge",
+        html: "<p>Updated preview</p>",
+      });
+    render(<FileReader {...readerProps} mode={mode} />);
+    const user = userEvent.setup();
+    expect(await screen.findByText("Plain text knowledge")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Refresh file" }));
+
+    expect(
+      await screen.findByText(
+        mode === "preview" ? "Updated preview" : "Updated knowledge",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("Plain text knowledge")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: mode === "preview" ? "Preview" : "Source",
+      }),
+    ).toHaveAttribute("aria-pressed", "true");
+  },
+);
+
+test("a failed refresh can be retried without reopening the file", async () => {
+  vi.spyOn(api, "file")
+    .mockResolvedValueOnce(baseFile)
+    .mockRejectedValueOnce(new Error("Connection lost"))
+    .mockResolvedValueOnce({ ...baseFile, source: "Recovered knowledge" });
+  render(<FileReader {...readerProps} />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Refresh file" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("Connection lost");
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+
+  expect(await screen.findByText("Recovered knowledge")).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("filename tooltip shows the full path on hover, focus, or click and dismisses on Escape or blur", async () => {
+  const path = "/docs/team notes/drafts/plan.md";
+  vi.spyOn(api, "file").mockResolvedValue({ ...baseFile, path });
+  const onFile = vi.fn();
+  render(<FileReader {...readerProps} path={path} onFile={onFile} />);
+  const user = userEvent.setup();
+  const filename = await screen.findByRole("button", {
+    name: "Show path for plan.md",
+  });
+  expect(filename).toHaveTextContent("plan.md");
+  expect(filename).toHaveAccessibleDescription(path);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("navigation", { name: "File location" }),
+  ).not.toBeInTheDocument();
+  await user.hover(filename);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(path);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  await user.unhover(filename);
+  await user.hover(filename);
+  expect(screen.getByRole("tooltip")).toBeVisible();
+  await user.unhover(filename);
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  await user.tab();
+  expect(filename).toHaveFocus();
+  expect(screen.getByRole("tooltip")).toBeVisible();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  expect(filename).toHaveFocus();
+  await user.click(filename);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(path);
+  await user.unhover(filename);
+  expect(screen.getByRole("tooltip")).toBeVisible();
+  await user.tab();
+  expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  expect(onFile).not.toHaveBeenCalled();
 });
 
 test("canonicalizes internal links once, preserves modified clicks, and protects images", async () => {
@@ -64,7 +156,9 @@ test("canonicalizes internal links once, preserves modified clicks, and protects
   render(<FileReader {...readerProps} path={file.path} onFile={onFile} />);
 
   const relative = (await screen.findByText("Relative")) as HTMLAnchorElement;
-  expect(relative.href).toBe(`${location.origin}/lore/docs/a%20b.md#part`);
+  await waitFor(() =>
+    expect(relative.href).toBe(`${location.origin}/lore/docs/a%20b.md#part`),
+  );
   expect(relative.href).not.toContain("%2520");
   fireEvent.click(relative);
   expect(onFile).toHaveBeenCalledWith("/docs/a b.md");
@@ -130,7 +224,7 @@ test("restores and tracks window scroll on mobile while desktop uses document sc
     <FileReader {...readerProps} scrollPosition={123} onScroll={onScroll} />,
   );
   await screen.findByText("Plain text knowledge");
-  expect(scrollTo).toHaveBeenCalledWith(0, 123);
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 123));
   fireEvent.scroll(window);
   expect(onScroll).toHaveBeenCalledWith(456);
   unmount();
@@ -148,7 +242,7 @@ test("restores and tracks window scroll on mobile while desktop uses document sc
   const container = view.container.querySelector(
     ".document-scroll",
   ) as HTMLElement;
-  expect(container.scrollTop).toBe(77);
+  await waitFor(() => expect(container.scrollTop).toBe(77));
   container.scrollTop = 81;
   fireEvent.scroll(container);
   expect(desktopScroll).toHaveBeenCalledWith(81);
@@ -238,7 +332,6 @@ test("timeline paginates and appends entries using next_cursor", async () => {
     <Details
       file={baseFile}
       contextWindow={200}
-      onCopy={vi.fn()}
       onAnalytics={vi.fn()}
     />,
   );
@@ -252,22 +345,84 @@ test("timeline paginates and appends entries using next_cursor", async () => {
   ).not.toBeInTheDocument();
 });
 
-test("clipboard actions announce success and failure", async () => {
-  const copy = vi
-    .fn()
-    .mockResolvedValueOnce(undefined)
-    .mockRejectedValueOnce(new Error("denied"));
-  render(
-    <Details
-      file={baseFile}
-      ratio={6}
-      contextWindow={12}
-      onCopy={copy}
-      onAnalytics={vi.fn()}
+test("copy buttons beside the file name copy the agent path and URL", async () => {
+  vi.spyOn(api, "file").mockResolvedValue(baseFile);
+  const onCopy = vi.fn();
+  render(<FileReader {...readerProps} onCopy={onCopy} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Copy agent path" }),
+  );
+  expect(onCopy).toHaveBeenLastCalledWith(baseFile.path);
+  fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
+  expect(onCopy).toHaveBeenLastCalledWith(location.href);
+});
+
+test("markdown outline lists headings, jumps to them, and switches out of source mode", async () => {
+  const file: FileResponse = {
+    ...baseFile,
+    path: "/docs/guide.md",
+    name: "guide.md",
+    content_type: "text/markdown",
+    html: "<h1>Guide</h1><p>Intro</p><h2>Install <code>cli</code></h2><h3>Linux</h3>",
+  };
+  vi.spyOn(api, "file").mockResolvedValue(file);
+  const offsets: Record<string, number> = {
+    Guide: 0,
+    "Install cli": 200,
+    Linux: 500,
+  };
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      const scroller = this.closest(".document-scroll") as HTMLElement | null;
+      const offset = offsets[this.textContent ?? ""];
+      return {
+        top: offset === undefined ? 0 : offset - (scroller?.scrollTop ?? 0),
+      } as DOMRect;
+    },
+  );
+  const onMode = vi.fn();
+  const user = userEvent.setup();
+  const { rerender } = render(
+    <FileReader {...readerProps} path={file.path} onMode={onMode} />,
+  );
+  await user.click(await screen.findByRole("button", { name: "Outline" }));
+  const outline = screen.getByRole("navigation", { name: "Document outline" });
+  const items = within(outline).getAllByRole("button");
+  expect(items.map((item) => item.textContent)).toEqual([
+    "Guide",
+    "Install cli",
+    "Linux",
+  ]);
+  expect(items[2].parentElement).toHaveStyle({ paddingLeft: "28px" });
+
+  const scroller = document.querySelector<HTMLElement>(".document-scroll")!;
+  await user.click(items[1]);
+  expect(scroller.scrollTop).toBe(184);
+  expect(items[1]).toHaveAttribute("aria-current", "location");
+
+  rerender(
+    <FileReader
+      {...readerProps}
+      path={file.path}
+      mode="source"
+      onMode={onMode}
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Copy agent path" }));
-  expect(await screen.findByText("Agent path copied.")).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Copy URL" }));
-  expect(await screen.findByText("Couldn’t copy url.")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Linux" }));
+  expect(onMode).toHaveBeenCalledWith("preview");
+  rerender(<FileReader {...readerProps} path={file.path} onMode={onMode} />);
+  await waitFor(() => expect(scroller.scrollTop).toBe(484));
+  expect(screen.getByRole("button", { name: "Linux" })).toHaveAttribute(
+    "aria-current",
+    "location",
+  );
+});
+
+test("outline tab is only offered for markdown documents", async () => {
+  vi.spyOn(api, "file").mockResolvedValue(baseFile);
+  render(<FileReader {...readerProps} />);
+  await screen.findByText("Plain text knowledge");
+  expect(
+    screen.queryByRole("button", { name: "Outline" }),
+  ).not.toBeInTheDocument();
 });
